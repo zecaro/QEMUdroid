@@ -5,6 +5,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "mt6768_soc.h"
 #include "mt6768_pmic.h"
 
@@ -30,6 +31,15 @@ static void mtk_pmic_write_reg(MtkPwrapState *s, uint16_t addr, uint16_t wdata)
         return;
     }
     s->pmic_regs[addr >> 1] = wdata;
+
+    /* MT6358 Fuel Gauge (FGADC_CON0=0x0d00): mirror SW latch trigger -> CON1[15] ready */
+    if (addr == 0x0d00) {
+        if (wdata & 0x6000) { /* FG_SW_READ_PRE / FG_SW_CLEAR */
+            s->pmic_regs[0x0d02 >> 1] |= 0x8000; /* FG_LATCHDATA_ST = ready */
+        } else {
+            s->pmic_regs[0x0d02 >> 1] &= ~0x8000;
+        }
+    }
 
     /* Mirror MT6358 buck/VSRAM VOSEL -> DA_VOSEL and EN -> DA_EN status regs */
     static const struct { uint16_t src, dst; uint8_t shift; } mirrors[] = {
@@ -327,6 +337,43 @@ void mt6768_dvfsp_create(MemoryRegion *sysmem)
     memory_region_add_subregion_overlap(sysmem, MT6768_DVFSP_BASE, mr_dvfsp, 1);
 }
 
+static const VMStateDescription vmstate_mtk_pwrap = {
+    .name = "mtk-pwrap",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkPwrapState, 0x400),
+        VMSTATE_UINT16_ARRAY(pmic_regs, MtkPwrapState, 0x8000),
+        VMSTATE_UINT32(wacs2_fsm, MtkPwrapState),
+        VMSTATE_UINT16(wacs2_rdata, MtkPwrapState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_sspm_ctrl = {
+    .name = "mtk-sspm-ctrl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(out_irq, MtkSspmMboxCtrlState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_eem = {
+    .name = "mtk-eem",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkEemState, 0x400),
+        VMSTATE_UINT32(coresel, MtkEemState),
+        VMSTATE_UINT32_ARRAY(eemen, MtkEemState, 8),
+        VMSTATE_UINT32_ARRAY(eemintsts, MtkEemState, 8),
+        VMSTATE_UINT32(pending_mask, MtkEemState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 void mt6768_pmic_init(MemoryRegion *sysmem, DeviceState *gic)
 {
     /* PMIC Wrapper + MT6358 PMIC */
@@ -351,9 +398,14 @@ void mt6768_pmic_init(MemoryRegion *sysmem, DeviceState *gic)
     for (uint32_t r = 0x1088; r <= 0x1116; r += 2) {
         pw->pmic_regs[r >> 1] = 0x8400; /* AUXADC RDY + room temp */
     }
+    /* Healthy Li-Ion battery (~4.15V -> ~90% SOC) so healthd never powers off */
+    pw->pmic_regs[0x1088 >> 1] = 0xe25d; /* AUXADC_ADC0 (BATADC): 0x625d => ~4150 mV */
+    pw->pmic_regs[0x108a >> 1] = 0xe25d; /* AUXADC_ADC1 (ISENSE): ~4150 mV */
+    pw->pmic_regs[0x0d02 >> 1] = 0x8000; /* FGADC_CON1: FG_LATCHDATA_ST ready */
     MemoryRegion *mr_pw = g_new0(MemoryRegion, 1);
     memory_region_init_io(mr_pw, NULL, &mtk_pwrap_ops, pw, "mtk-pwrap", 0x1000);
     memory_region_add_subregion(sysmem, MT6768_PWRAP_BASE, mr_pw);
+    vmstate_register_any(NULL, &vmstate_mtk_pwrap, pw);
 
     /* SSPM mailboxes (pre-populated with SSPM firmware IPI slot magics) */
     mt6768_add_scratch(sysmem, "mtk-sspm-cfg", 0x10440000, 0x10000);
@@ -375,6 +427,7 @@ void mt6768_pmic_init(MemoryRegion *sysmem, DeviceState *gic)
         memory_region_init_io(mr_mc, NULL, &mtk_sspm_ctrl_ops, mc,
                               mname, 0x1000);
         memory_region_add_subregion(sysmem, 0x10451000 + m * 0x10000, mr_mc);
+        vmstate_register_any(NULL, &vmstate_mtk_sspm_ctrl, mc);
     }
     /* mbox0: RX ids 0..5 */
     for (int i = 0; i <= 2; i++)   mbs[0]->regs[i] = 0x4d010003;
@@ -403,4 +456,5 @@ void mt6768_pmic_init(MemoryRegion *sysmem, DeviceState *gic)
     MemoryRegion *mr_eem = g_new0(MemoryRegion, 1);
     memory_region_init_io(mr_eem, NULL, &mtk_eem_ops, eem, "mtk-eem", 0x1000);
     memory_region_add_subregion(sysmem, MT6768_EEM_BASE, mr_eem);
+    vmstate_register_any(NULL, &vmstate_mtk_eem, eem);
 }

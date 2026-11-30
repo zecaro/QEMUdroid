@@ -9,6 +9,7 @@
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "chardev/char-fe.h"
@@ -44,8 +45,13 @@ void mt6768_poll_check(const char *name, hwaddr addr, uint32_t val)
     static const char *last_name;
     static hwaddr last_addr = -1;
     static uint32_t cnt;
+    static uint32_t total_logged;
+    if (total_logged >= 16) {
+        return;
+    }
     if (name == last_name && addr == last_addr) {
         if (++cnt == 1000) {
+            total_logged++;
             qemu_log_mask(LOG_UNIMP, "mt6768: POLLING %s[0x%03" HWADDR_PRIx
                           "] = 0x%08x\n", name, addr, val);
         }
@@ -85,11 +91,12 @@ struct MtkApUartState {
     uint8_t rx_fifo[MTK_UART_RX_FIFO_SIZE];
     unsigned rx_head;
     unsigned rx_count;
+    bool break_pending;
 };
 
 static void mtk_apuart_update_irq(MtkApUartState *s)
 {
-    bool rx_irq = (s->ier & 0x01) && (s->rx_count > 0);
+    bool rx_irq = (s->ier & 0x01) && (s->rx_count > 0 || s->break_pending);
     bool tx_irq = (s->ier & 0x02) && s->thre_ipending;
     qemu_set_irq(s->irq, (rx_irq || tx_irq) ? 1 : 0);
 }
@@ -104,6 +111,10 @@ static uint64_t mtk_apuart_read(void *opaque, hwaddr addr, unsigned size)
     case 0x00: /* RBR / DLL */
         if (dlab) {
             val = s->dll;
+        } else if (s->break_pending) {
+            s->break_pending = false;
+            val = 0;
+            mtk_apuart_update_irq(s);
         } else if (s->rx_count > 0) {
             val = s->rx_fifo[s->rx_head];
             s->rx_head = (s->rx_head + 1) % MTK_UART_RX_FIFO_SIZE;
@@ -115,7 +126,7 @@ static uint64_t mtk_apuart_read(void *opaque, hwaddr addr, unsigned size)
         val = dlab ? s->dlh : s->ier;
         break;
     case 0x08: /* IIR */
-        if ((s->ier & 0x01) && s->rx_count > 0) {
+        if ((s->ier & 0x01) && (s->rx_count > 0 || s->break_pending)) {
             val = 0x04; /* RDA */
         } else if ((s->ier & 0x02) && s->thre_ipending) {
             val = 0x02; /* THRE */
@@ -132,7 +143,9 @@ static uint64_t mtk_apuart_read(void *opaque, hwaddr addr, unsigned size)
     case 0x10: val = s->mcr; break;
     case 0x14: /* LSR */
         val = 0x60; /* THRE | TEMT */
-        if (s->rx_count > 0) {
+        if (s->break_pending) {
+            val |= 0x11; /* BI | DR */
+        } else if (s->rx_count > 0) {
             val |= 0x01; /* DR */
         }
         break;
@@ -208,6 +221,10 @@ static void mtk_apuart_receive(void *opaque, const uint8_t *buf, int size)
 {
     MtkApUartState *s = opaque;
     for (int i = 0; i < size && s->rx_count < MTK_UART_RX_FIFO_SIZE; i++) {
+        if (buf[i] == 0x05) { /* Ctrl+E -> inject UART BREAK for Linux Magic SysRq */
+            s->break_pending = true;
+            continue;
+        }
         unsigned tail = (s->rx_head + s->rx_count) % MTK_UART_RX_FIFO_SIZE;
         s->rx_fifo[tail] = buf[i];
         s->rx_count++;
@@ -604,33 +621,39 @@ bool mt6768_m4u_translate(uint32_t mva, hwaddr *out_pa)
     if (!g_mtk_m4u) {
         return false;
     }
-    uint32_t pt_base = g_mtk_m4u->regs[0] & ~0x3fffu; /* REG_MMU_PT_BASE_ADDR */
+    uint32_t pt_reg = g_mtk_m4u->regs[0]; /* REG_MMU_PT_BASE_ADDR */
+    uint64_t pt_base = ((uint64_t)(pt_reg & 0x3u) << 32) | (pt_reg & ~0x3fffu);
     if (!pt_base) {
         return false;
     }
     uint32_t l1_idx = mva >> 20;
     uint32_t l1 = address_space_ldl_le(&address_space_memory,
-                                       (hwaddr)pt_base + l1_idx * 4,
+                                       (hwaddr)(pt_base + l1_idx * 4),
                                        MEMTXATTRS_UNSPECIFIED, NULL);
     uint32_t l1_type = l1 & 0x3;
     if (l1_type == 2) { /* 1 MiB section */
-        uint64_t hi = ((uint64_t)((l1 >> 9) & 1) << 32);
+        uint64_t hi = (((uint64_t)((l1 >> 9) & 1) << 32) |
+                       ((uint64_t)((l1 >> 4) & 1) << 33));
         *out_pa = hi | (l1 & 0xfff00000u) | (mva & 0x000fffffu);
         return true;
     }
     if (l1_type == 1) { /* Page table (256 x 4KiB) */
-        uint32_t l2_base = l1 & 0xfffffc00u;
+        uint64_t l2_hi = (((uint64_t)((l1 >> 9) & 1) << 32) |
+                          ((uint64_t)((l1 >> 4) & 1) << 33));
+        uint64_t l2_base = l2_hi | (l1 & 0xfffffc00u);
         uint32_t l2_idx = (mva >> 12) & 0xff;
         uint32_t l2 = address_space_ldl_le(&address_space_memory,
-                                           (hwaddr)l2_base + l2_idx * 4,
+                                           (hwaddr)(l2_base + l2_idx * 4),
                                            MEMTXATTRS_UNSPECIFIED, NULL);
         if ((l2 & 0x3) == 2 || (l2 & 0x3) == 3) { /* Small 4KiB page */
-            uint64_t hi = ((uint64_t)((l2 >> 9) & 1) << 32);
+            uint64_t hi = (((uint64_t)((l2 >> 9) & 1) << 32) |
+                           ((uint64_t)((l2 >> 4) & 1) << 33));
             *out_pa = hi | (l2 & 0xfffff000u) | (mva & 0x00000fffu);
             return true;
         }
         if ((l2 & 0x3) == 1) { /* Large 64KiB page */
-            uint64_t hi = ((uint64_t)((l2 >> 9) & 1) << 32);
+            uint64_t hi = (((uint64_t)((l2 >> 9) & 1) << 32) |
+                           ((uint64_t)((l2 >> 4) & 1) << 33));
             *out_pa = hi | (l2 & 0xffff0000u) | (mva & 0x0000ffffu);
             return true;
         }
@@ -689,6 +712,82 @@ static const MemoryRegionOps mtk_scratch_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+static const VMStateDescription vmstate_mtk_scratch = {
+    .name = "mtk-scratch",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VBUFFER_UINT32(regs, MtkScratchState, 1, NULL, size),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_m4u = {
+    .name = "mtk-m4u",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkM4uState, 0x400),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_systimer = {
+    .name = "mtk-systimer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkSystimerState, 0x400),
+        VMSTATE_INT64(expire_ns, MtkSystimerState),
+        VMSTATE_BOOL(armed, MtkSystimerState),
+        VMSTATE_TIMER_PTR(timer, MtkSystimerState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_spm = {
+    .name = "mtk-spm",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkSpmState, 0x400),
+        VMSTATE_BOOL(secure_mode, MtkSpmState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_infracfg = {
+    .name = "mtk-infracfg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkInfracfgState, 0x400),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_topckgen = {
+    .name = "mtk-topckgen",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkTopckgenState, 0x400),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mtk_i2c = {
+    .name = "mtk-i2c",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(intr_stat, MtkI2cState),
+        VMSTATE_UINT32(intr_mask, MtkI2cState),
+        VMSTATE_UINT32_ARRAY(regs, MtkI2cState, 0x40),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 MtkScratchState *mt6768_add_scratch(MemoryRegion *sysmem, const char *name,
                                     hwaddr base, uint32_t size)
 {
@@ -699,6 +798,7 @@ MtkScratchState *mt6768_add_scratch(MemoryRegion *sysmem, const char *name,
     s->regs = g_malloc0(size);
     memory_region_init_io(mr, NULL, &mtk_scratch_ops, s, name, size);
     memory_region_add_subregion(sysmem, base, mr);
+    vmstate_register_any(NULL, &vmstate_mtk_scratch, s);
     return s;
 }
 
@@ -781,6 +881,7 @@ void mt6768_soc_init(MemoryRegion *sysmem, DeviceState *gic, bool secure_mode)
     MemoryRegion *mr_m4u = g_new0(MemoryRegion, 1);
     memory_region_init_io(mr_m4u, NULL, &mtk_m4u_ops, m4u, "mtk-m4u", 0x1000);
     memory_region_add_subregion(sysmem, MT6768_M4U_BASE, mr_m4u);
+    vmstate_register_any(NULL, &vmstate_mtk_m4u, m4u);
 
     MtkSystimerState *st = g_new0(MtkSystimerState, 1);
     st->irq = qdev_get_gpio_in(gic, MT6768_IRQ_SYSTIMER);
@@ -789,6 +890,7 @@ void mt6768_soc_init(MemoryRegion *sysmem, DeviceState *gic, bool secure_mode)
     memory_region_init_io(mr_st, NULL, &mtk_systimer_ops, st,
                           "mtk-systimer", 0x1000);
     memory_region_add_subregion(sysmem, MT6768_SYSTIMER_BASE, mr_st);
+    vmstate_register_any(NULL, &vmstate_mtk_systimer, st);
 
     /* MCUCFG + SPM (wired for ATF PSCI CPU_ON) */
     MtkScratchState *mcucfg = mt6768_add_scratch(sysmem, "mtk-mcucfg",
@@ -805,6 +907,7 @@ void mt6768_soc_init(MemoryRegion *sysmem, DeviceState *gic, bool secure_mode)
     MemoryRegion *mr_spm = g_new0(MemoryRegion, 1);
     memory_region_init_io(mr_spm, NULL, &mtk_spm_ops, spm, "mtk-spm", 0x1000);
     memory_region_add_subregion(sysmem, MT6768_SPM_BASE, mr_spm);
+    vmstate_register_any(NULL, &vmstate_mtk_spm, spm);
 
     /* INFRACFG_AO + clock/reset/MFG scratchpad controllers */
     MtkInfracfgState *infra = g_new0(MtkInfracfgState, 1);
@@ -812,12 +915,14 @@ void mt6768_soc_init(MemoryRegion *sysmem, DeviceState *gic, bool secure_mode)
     memory_region_init_io(mr_infra, NULL, &mtk_infracfg_ops, infra,
                           "mtk-infracfg", 0x1000);
     memory_region_add_subregion(sysmem, MT6768_INFRACFG_BASE, mr_infra);
+    vmstate_register_any(NULL, &vmstate_mtk_infracfg, infra);
 
     MtkTopckgenState *topck = g_new0(MtkTopckgenState, 1);
     MemoryRegion *mr_topck = g_new0(MemoryRegion, 1);
     memory_region_init_io(mr_topck, NULL, &mtk_topckgen_ops, topck,
                           "mtk-topckgen", 0x1000);
     memory_region_add_subregion(sysmem, MT6768_TOPCKGEN_BASE, mr_topck);
+    vmstate_register_any(NULL, &vmstate_mtk_topckgen, topck);
     mt6768_add_scratch(sysmem, "mtk-pericfg",  MT6768_PERICFG_BASE,  0x1000);
     mt6768_add_scratch(sysmem, "mtk-toprgu",   MT6768_TOPRGU_BASE,   0x1000);
     mt6768_add_scratch(sysmem, "mtk-apmixed",  MT6768_APMIXED_BASE,  0x1000);
@@ -840,6 +945,7 @@ void mt6768_soc_init(MemoryRegion *sysmem, DeviceState *gic, bool secure_mode)
         snprintf(iname, sizeof(iname), "mtk-i2c%zu", i);
         memory_region_init_io(mr_ic, NULL, &mtk_i2c_ops, ic, iname, 0x1000);
         memory_region_add_subregion(sysmem, i2c_devs[i].base, mr_ic);
+        vmstate_register_any(NULL, &vmstate_mtk_i2c, ic);
     }
 }
 

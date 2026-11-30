@@ -15,20 +15,29 @@ Full-system **QEMU 10.0.0 (ARM64)** machine emulation for an **unmodified Samsun
 | `mt6768_msdc.c/.h` | MSDC0/1 eMMC 5.0 GPD/BD DMA controller |
 | `mt6768_tee.c/.h` | Real EL3 boot of stock ATF `1.6_s` → Samsung TEEGRIS `4.2.0.0` + `tzar.img` (`SMC 0xb2000014`) + ARM CryptoCell DXCC-312 HUK KDF |
 | `mt6768_cmdq.c/.h` | MediaTek Global Command Engine (GCE / CMDQ @ `0x10238000`) 64-bit instruction executor |
-| `mt6768_disp.c/.h` | MediaTek `dispsys` (`OVL0`, `OVL0_2L`, `RDMA0`, `DSI0`, `mm_mutex`) + 60 Hz VSYNC + QEMU Cocoa 720×1600 display console |
-| `mt6768_mali.c/.h` | ARM Mali-G52 MC2 (Bifrost v7, `GPU_ID 0x72120000`) GPU control, power management, 4-level LPAE MMU, and Job Manager (`JS0..JS2`) |
+| `mt6768_disp.c/.h` | MediaTek `dispsys` (`OVL0`, `OVL0_2L`, `RDMA0`, `DSI0`, `mm_mutex`) + atomic OVL frame latch + 60 Hz VSYNC + QEMU Cocoa 720×1600 display console |
+| `mt6768_mali.c/.h` | ARM Mali-G52 MC2 (Bifrost v7, `GPU_ID 0x72120000`) GPU control, power management, 4-level LPAE MMU, Job Manager (`JS0..JS2`), and `VMState` |
+| `mt6768_mali_bifrost.c`, `mt6768_mali_exec.c`, `mt6768_mali_raster.c`, `mt6768_mali_mem.c`, `mt6768_mali_gpu.h` | Complete software Bifrost v7 GPU backend: Job Chain walker, Bifrost ISA v7 interpreter (`+TEXC` incl. `texelFetch`, `+LD_VAR`, `+BLEND`, `+ATEST`, Pre/Post-Frame Shaders), 16-thread tile rasterizer, Fragment Job tile bounds & Tile Enable Map, AFBC/u-interleaved/linear texture & RT codecs |
+| `mt6768_input.c/.h` | FocalTech FT8057S SPI2 touchscreen + EINT0 IRQ controller (wired to QEMU Cocoa mouse/pointer) and MTK Keypad (`mtk-kpd`) |
+| `tools/qmp_ctl.py` | Lightweight QMP automation CLI (`status`, `shot`, `tap`, `swipe`, `key`, `savevm`, `loadvm`, `snapshots`, `quit`) |
 
 ## Milestones
 
 - [x] **M1 — Kernel Boot:** Unmodified stock Samsung Linux 4.19 kernel + DTB + ramdisk on 8 CPUs to Android `/init`.
 - [x] **M2 — eMMC & Android Userspace:** Sparse 16 GiB GPT eMMC (`tools/build_emmc.py`) + `mtk-msdc0` DMA; mounts EROFS `super` (`system`/`vendor`/`product`/`odm`) with `dm-verity`, `prism`, `optics`, `efs`, `sec_efs`.
 - [x] **M3 — Real TrustZone & FBE `/data`:** Boots real stock ATF `1.6_s` (EL3) → Samsung TEEGRIS `4.2.0.0` (S-EL1) + `tzar.img` + Keymint `100.2.05` + `tzdaemon`/`tzts_daemon`; mounts encrypted `/data` (`init_user0` = 0), activates all 13 APEXes, starts `zygote`, `gralloc`, `hwcomposer-2-1`, and `surfaceflinger`.
-- [ ] **M4 — Display (`mtkfb`/`dispsys`), Mali-G52 GPU & Touch:**
+- [x] **M4 — Display (`mtkfb`/`dispsys`), Mali-G52 Bifrost v7 GPU & Touch:**
   - [x] GCE/CMDQ (`10238000.gce_mbox`) executes display command buffers with zero timeouts
-  - [x] `mtkfb` probes `virtual_dsi_vdo_default` (720×1600 HD+) and creates `/dev/graphics/fb0`
-  - [x] `hwcomposer-2-1` configures `OVL1` 720×1600 layers (translated via M4U IOMMU)
-  - [x] Stock `mali` DDK `r32p1-00bet5` probes `Mali-G52 MC2` (`arch 7.2.1 r0p0`) as `/dev/mali0`
-  - [ ] Full Mali-G52 Bifrost job/shader execution for `SurfaceFlinger` & One UI + touch input
+  - [x] `mtkfb` probes `virtual_dsi_vdo_default` (720×1600 HD+) with atomic `OVL0_2L` + `OVL0` frame latching (immune to `disp_idlemgr` idle clear race)
+  - [x] Stock `mali` DDK `r32p1-00bet5` & `libGLES_mali.so` run live on emulated Mali-G52 MC2 (`arch 7.2.1 r0p0`): full Bifrost v7 ISA, Pre/Post-Frame Shaders, `texelFetch`, Fragment Job tile bounds & Tile Enable Map, multi-threaded tile rasterization
+  - [x] Interactive mouse/touch via FocalTech FT8057S SPI2 + EINT0 and hardware keys via `mtk-kpd`
+- [x] **M5 — Samsung One UI 5.1 Home Launcher & Instant Snapshots (`savevm`/`loadvm`):**
+  - [x] Full `VMState` serialization across all MT6768 SoC, PMIC, MSDC, CMDQ, Display, Mali GPU, and Input devices
+  - [x] Live Samsung One UI 5.1 Lock Screen, Home Launcher, App Drawer, and Settings interactive in QEMU Cocoa window (`-display cocoa,show-cursor=on`)
+  - [x] 2-second instant resume via `SNAP=launcher ./tools/boot_m4.sh` (`emmc/a05m_snap.qcow2`)
+- [ ] **M6 — Hybrid HVF Acceleration (`-accel hvf` + SMC TEE Bridge) & GPU Debug APK:**
+  - [ ] Run Android EL1/EL0 natively on Apple Silicon via Hypervisor.framework (`EC_AA64_SMC` trapping to ATF/TEEGRIS bridge) for ~20× faster CPU execution
+  - [ ] Build a dedicated GPU diagnostic APK to rapidly validate remaining Bifrost shader/blending edge cases (e.g., `ImageWallpaper`)
 
 ## Building & Running
 
@@ -45,4 +54,8 @@ Full-system **QEMU 10.0.0 (ARM64)** machine emulation for an **unmodified Samsun
 3. Boot with real ATF + TEEGRIS + Cocoa display window:
    ```bash
    ./tools/boot_m4.sh
+   ```
+   Or resume a saved QCOW2 snapshot in ~2 seconds:
+   ```bash
+   SNAP=launcher ./tools/boot_m4.sh
    ```

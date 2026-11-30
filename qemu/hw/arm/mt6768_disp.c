@@ -17,6 +17,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "exec/address-spaces.h"
 #include "ui/console.h"
 #include "mt6768_soc.h"
@@ -32,6 +33,7 @@
 #define DISP_OVL0_2L_OFF        0x0c000
 #define DISP_RDMA0_OFF          0x0d000
 #define DISP_WDMA0_OFF          0x0e000
+#define DISP_DITHER0_OFF        0x13000
 #define DISP_DSI0_OFF           0x14000
 #define DISP_MM_MUTEX_OFF       0x16000
 
@@ -48,13 +50,22 @@
 #define OVL_INTSTA              0x008
 #define OVL_EN                  0x00c
 #define OVL_ROI_SIZE            0x020
+#define OVL_ROI_BGCLR           0x028
 #define OVL_SRC_CON             0x02c
 #define OVL_L_CON(n)            (0x030 + (n) * 0x20)
 #define OVL_L_SRC_SIZE(n)       (0x038 + (n) * 0x20)
 #define OVL_L_OFFSET(n)         (0x03c + (n) * 0x20)
 #define OVL_L_ADDR_OLD(n)       (0x040 + (n) * 0x20)
 #define OVL_L_PITCH(n)          (0x044 + (n) * 0x20)
+#define OVL_L_CLR(n)            (0x25c + (n) * 4)
+#define OVL_DATAPATH_EXT_CON    0x324
+#define OVL_EL_CON(n)           (0x330 + (n) * 0x20)
+#define OVL_EL_SRC_SIZE(n)      (0x338 + (n) * 0x20)
+#define OVL_EL_OFFSET(n)        (0x33c + (n) * 0x20)
+#define OVL_EL_PITCH(n)         (0x344 + (n) * 0x20)
+#define OVL_EL_CLR(n)           (0x390 + (n) * 4)
 #define OVL_L_ADDR(n)           (0xf40 + (n) * 0x20)
+#define OVL_EL_ADDR(n)          (0xfb0 + (n) * 4)
 
 /* RDMA0 key register offsets */
 #define RDMA_INT_ENABLE         0x000
@@ -89,7 +100,12 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     bool dirty;
+    bool has_ovl_frame;
+    uint32_t vsync_div;
+    uint32_t regs_bytes;
+    uint32_t fb_bytes;
     uint8_t *row_buf;
+    uint32_t *fb_full; /* 720x1600 internal composite buffer -> 2x2 downscale to 360x800 */
 } MtkDispState;
 
 static inline uint32_t disp_reg_get(MtkDispState *s, uint32_t off)
@@ -127,32 +143,52 @@ static void disp_update_irqs(MtkDispState *s)
 
 /* Convert one pixel from MTK OVL format to host PIXMAN_x8r8g8b8 (0x00RRGGBB) */
 static inline uint32_t mtk_decode_pixel(const uint8_t *p, uint32_t fmt,
-                                        bool rgb_swap, uint8_t *out_alpha)
+                                        bool btsw, bool rgb_swap,
+                                        bool clrfmt_man, uint8_t *out_alpha)
 {
     uint8_t r = 0, g = 0, b = 0, a = 0xff;
     switch (fmt) {
-    case 0: { /* RGB565 */
+    case 0: { /* RGB565 / BGR565 */
         uint16_t v = p[0] | ((uint16_t)p[1] << 8);
         r = ((v >> 11) & 0x1f) << 3;
         g = ((v >> 5) & 0x3f) << 2;
         b = (v & 0x1f) << 3;
+        if (btsw) {
+            uint8_t t = r; r = b; b = t;
+        }
         break;
     }
-    case 1: /* RGB888 */
-        b = p[0]; g = p[1]; r = p[2];
+    case 1: /* RGB888 / BGR888 */
+        if (btsw) {
+            r = p[0]; g = p[1]; b = p[2];
+        } else {
+            b = p[0]; g = p[1]; r = p[2];
+        }
         break;
-    case 2: /* RGBA8888 / BGRA8888 */
-        if (rgb_swap) {
+    case 2: /* RGBA8888 (btsw=1) / BGRA8888 (btsw=0) */
+        if (btsw) {
             r = p[0]; g = p[1]; b = p[2]; a = p[3];
         } else {
             b = p[0]; g = p[1]; r = p[2]; a = p[3];
         }
         break;
-    case 3: /* ARGB8888 / ABGR8888 */
-        if (rgb_swap) {
-            a = p[0]; r = p[1]; g = p[2]; b = p[3];
+    case 3: /* ARGB/ABGR or premultiplied P* (clrfmt_man=1) from ddp_info.h */
+        if (clrfmt_man) {
+            if (!btsw && rgb_swap) {        /* UFMT_PRGBA8888: [R,G,B,A] */
+                r = p[0]; g = p[1]; b = p[2]; a = p[3];
+            } else if (!btsw && !rgb_swap) { /* UFMT_PBGRA8888: [B,G,R,A] */
+                b = p[0]; g = p[1]; r = p[2]; a = p[3];
+            } else if (btsw && !rgb_swap) {  /* UFMT_PARGB8888: [A,R,G,B] */
+                a = p[0]; r = p[1]; g = p[2]; b = p[3];
+            } else {                         /* UFMT_PABGR8888: [A,B,G,R] */
+                a = p[0]; b = p[1]; g = p[2]; r = p[3];
+            }
         } else {
-            a = p[0]; b = p[1]; g = p[2]; r = p[3];
+            if (btsw) { /* UFMT_ARGB8888 */
+                a = p[0]; r = p[1]; g = p[2]; b = p[3];
+            } else {    /* UFMT_ABGR8888 */
+                a = p[0]; b = p[1]; g = p[2]; r = p[3];
+            }
         }
         break;
     default: /* Default 32-bit BGRA */
@@ -178,9 +214,6 @@ static void disp_read_mem(uint64_t addr, bool use_m4u, uint8_t *dst, size_t len)
         if (mt6768_m4u_translate(mva, &pa)) {
             address_space_read(&address_space_memory, pa,
                                MEMTXATTRS_UNSPECIFIED, dst, chunk);
-        } else if (mva >= 0x40000000u) {
-            address_space_read(&address_space_memory, mva,
-                               MEMTXATTRS_UNSPECIFIED, dst, chunk);
         } else {
             memset(dst, 0, chunk);
         }
@@ -190,11 +223,45 @@ static void disp_read_mem(uint64_t addr, bool use_m4u, uint8_t *dst, size_t len)
     }
 }
 
+static void disp_fill_const_layer(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
+                                  uint32_t src_w, uint32_t src_h,
+                                  uint32_t ox, uint32_t oy,
+                                  uint32_t clr_argb, bool alpha_en,
+                                  uint8_t const_alpha)
+{
+    uint32_t copy_w = (ox < dst_w) ? MIN(src_w, dst_w - ox) : 0;
+    uint32_t copy_h = (oy < dst_h) ? MIN(src_h, dst_h - oy) : 0;
+    uint32_t sr = (clr_argb >> 16) & 0xffu;
+    uint32_t sg = (clr_argb >> 8) & 0xffu;
+    uint32_t sb = clr_argb & 0xffu;
+    uint32_t sa = alpha_en ? const_alpha : 255u;
+    uint32_t inv = 255u - sa;
+    uint32_t solid = (sr << 16) | (sg << 8) | sb;
+
+    for (uint32_t y = 0; y < copy_h; y++) {
+        uint32_t *drow = dst + (oy + y) * dst_w + ox;
+        if (!alpha_en || sa >= 255u) {
+            for (uint32_t x = 0; x < copy_w; x++) {
+                drow[x] = solid;
+            }
+        } else if (sa > 0) {
+            for (uint32_t x = 0; x < copy_w; x++) {
+                uint32_t bg = drow[x];
+                uint32_t r = (sr * sa + ((bg >> 16) & 0xffu) * inv) / 255u;
+                uint32_t g = (sg * sa + ((bg >> 8) & 0xffu) * inv) / 255u;
+                uint32_t b = (sb * sa + (bg & 0xffu) * inv) / 255u;
+                drow[x] = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
 static void disp_blit_layer(MtkDispState *s, uint32_t *dst, uint32_t dst_w,
                             uint32_t dst_h, uint64_t pa, bool use_m4u,
                             uint32_t src_w, uint32_t src_h, uint32_t pitch,
                             uint32_t ox, uint32_t oy, uint32_t fmt,
-                            bool rgb_swap, bool alpha_en, uint8_t const_alpha)
+                            bool btsw, bool rgb_swap, bool clrfmt_man,
+                            bool alpha_en, uint8_t const_alpha)
 {
     uint32_t bpp = (fmt == 0) ? 2 : (fmt == 1) ? 3 : 4;
     if (pitch == 0) {
@@ -205,6 +272,7 @@ static void disp_blit_layer(MtkDispState *s, uint32_t *dst, uint32_t dst_w,
     }
     uint32_t copy_w = (ox < dst_w) ? MIN(src_w, dst_w - ox) : 0;
     uint32_t copy_h = (oy < dst_h) ? MIN(src_h, dst_h - oy) : 0;
+    bool premul = (fmt == 3 && clrfmt_man);
 
     for (uint32_t y = 0; y < copy_h; y++) {
         disp_read_mem(pa + (uint64_t)y * pitch, use_m4u, s->row_buf,
@@ -213,22 +281,32 @@ static void disp_blit_layer(MtkDispState *s, uint32_t *dst, uint32_t dst_w,
         for (uint32_t x = 0; x < copy_w; x++) {
             uint8_t a = 0xff;
             uint32_t pix = mtk_decode_pixel(s->row_buf + x * bpp, fmt,
-                                            rgb_swap, &a);
+                                            btsw, rgb_swap, clrfmt_man, &a);
             if (!alpha_en) {
                 drow[x] = pix;
             } else {
                 uint32_t eff_a = ((uint32_t)a * const_alpha) / 255u;
-                if (eff_a >= 255) {
+                if (eff_a == 0) {
+                    continue;
+                }
+                if (eff_a >= 255 && (!premul || const_alpha == 255)) {
                     drow[x] = pix;
-                } else if (eff_a > 0) {
+                } else {
                     uint32_t bg = drow[x];
                     uint32_t inv = 255 - eff_a;
-                    uint32_t r = ((((pix >> 16) & 0xff) * eff_a) +
-                                  (((bg >> 16) & 0xff) * inv)) / 255;
-                    uint32_t g = ((((pix >> 8) & 0xff) * eff_a) +
-                                  (((bg >> 8) & 0xff) * inv)) / 255;
-                    uint32_t b = (((pix & 0xff) * eff_a) +
-                                  ((bg & 0xff) * inv)) / 255;
+                    uint32_t sr = (pix >> 16) & 0xff;
+                    uint32_t sg = (pix >> 8) & 0xff;
+                    uint32_t sb = pix & 0xff;
+                    uint32_t r, g, b;
+                    if (premul) {
+                        r = MIN(255u, (sr * const_alpha + ((bg >> 16) & 0xff) * inv) / 255u);
+                        g = MIN(255u, (sg * const_alpha + ((bg >> 8) & 0xff) * inv) / 255u);
+                        b = MIN(255u, (sb * const_alpha + (bg & 0xff) * inv) / 255u);
+                    } else {
+                        r = (sr * eff_a + ((bg >> 16) & 0xff) * inv) / 255u;
+                        g = (sg * eff_a + ((bg >> 8) & 0xff) * inv) / 255u;
+                        b = (sb * eff_a + (bg & 0xff) * inv) / 255u;
+                    }
                     drow[x] = (r << 16) | (g << 8) | b;
                 }
             }
@@ -236,31 +314,64 @@ static void disp_blit_layer(MtkDispState *s, uint32_t *dst, uint32_t dst_w,
     }
 }
 
-static void disp_composite_frame(MtkDispState *s)
+static bool disp_latch_ovl_frame(MtkDispState *s)
 {
-    DisplaySurface *surface = qemu_console_surface(s->con);
-    if (!surface) {
-        return;
+    if (!s->fb_full) {
+        return false;
     }
-    uint32_t dst_w = surface_width(surface);
-    uint32_t dst_h = surface_height(surface);
-    uint32_t *dst = surface_data(surface);
+    uint32_t full_w = s->width;
+    uint32_t full_h = s->height;
+    uint32_t *dst = s->fb_full;
     bool drew_any = false;
 
-    /* 1. Try OVL0 (4 layers) + OVL0_2L (2 layers) */
+    /* Composite MT6768 OVL pipeline in hardware order: OVL0_2L -> OVL0 */
     static uint32_t ovl_log_cnt;
-    static const uint32_t ovl_bases[2] = { DISP_OVL0_OFF, DISP_OVL0_2L_OFF };
-    static const int ovl_layers[2] = { 4, 2 };
+    static const uint32_t ovl_bases[2] = { DISP_OVL0_2L_OFF, DISP_OVL0_OFF };
+    static const int ovl_layers[2] = { 2, 4 };
     for (int o = 0; o < 2; o++) {
         uint32_t base = ovl_bases[o];
+        if (!(disp_reg_get(s, base + OVL_EN) & 1)) {
+            continue;
+        }
         uint32_t src_con = disp_reg_get(s, base + OVL_SRC_CON);
-        if (!(disp_reg_get(s, base + OVL_EN) & 1) || !(src_con & 0xf)) {
+        uint32_t ext_con = disp_reg_get(s, base + OVL_DATAPATH_EXT_CON);
+        if (!(src_con & 0xf) && !(ext_con & 0x7)) {
             continue;
         }
         for (int n = 0; n < ovl_layers[o]; n++) {
             if (!(src_con & (1u << n))) {
                 continue;
             }
+            uint32_t lcon = disp_reg_get(s, base + OVL_L_CON(n));
+            uint32_t sz = disp_reg_get(s, base + OVL_L_SRC_SIZE(n));
+            uint32_t off = disp_reg_get(s, base + OVL_L_OFFSET(n));
+            uint32_t lw = sz & 0x1fff;
+            uint32_t lh = (sz >> 16) & 0x1fff;
+            uint32_t lx = off & 0x1fff;
+            uint32_t ly = (off >> 16) & 0x1fff;
+            uint32_t lsrc = (lcon >> 28) & 0x3;
+            bool alpha_en = (lcon >> 8) & 1;
+            uint8_t const_alpha = lcon & 0xff;
+
+            if (!drew_any) {
+                uint32_t bg = disp_reg_get(s, base + OVL_ROI_BGCLR) & 0x00ffffffu;
+                if (bg == 0) {
+                    memset(dst, 0, full_w * full_h * 4);
+                } else {
+                    for (uint32_t i = 0; i < full_w * full_h; i++) {
+                        dst[i] = bg;
+                    }
+                }
+                drew_any = true;
+            }
+
+            if (lsrc != 0) {
+                uint32_t clr = disp_reg_get(s, base + OVL_L_CLR(n));
+                disp_fill_const_layer(dst, full_w, full_h, lw, lh, lx, ly,
+                                      clr, alpha_en, const_alpha);
+                continue;
+            }
+
             uint32_t addr = disp_reg_get(s, base + OVL_L_ADDR(n));
             if (addr == 0) {
                 addr = disp_reg_get(s, base + OVL_L_ADDR_OLD(n));
@@ -268,35 +379,106 @@ static void disp_composite_frame(MtkDispState *s)
             if (addr == 0) {
                 continue;
             }
-            uint32_t lcon = disp_reg_get(s, base + OVL_L_CON(n));
-            uint32_t sz = disp_reg_get(s, base + OVL_L_SRC_SIZE(n));
-            uint32_t off = disp_reg_get(s, base + OVL_L_OFFSET(n));
             uint32_t pitch = disp_reg_get(s, base + OVL_L_PITCH(n)) & 0xffff;
+            uint32_t fmt = (lcon >> 12) & 0xf;
+            bool clrfmt_man = (lcon >> 23) & 1;
+            bool btsw = (lcon >> 24) & 1;
+            bool rgb_swap = (lcon >> 25) & 1;
+            disp_blit_layer(s, dst, full_w, full_h, addr, true, lw, lh, pitch,
+                            lx, ly, fmt, btsw, rgb_swap, clrfmt_man, alpha_en,
+                            const_alpha ? const_alpha : 0xff);
+            static uint32_t last_mva[2][4];
+            if (pitch != 1472 && addr != last_mva[o][n] && ovl_log_cnt < 10) {
+                last_mva[o][n] = addr;
+                ovl_log_cnt++;
+                hwaddr pa = 0;
+                bool ok = mt6768_m4u_translate(addr, &pa);
+                uint32_t nonblack = 0;
+                for (uint32_t i = 0; i < full_w * full_h; i += 16) {
+                    if (dst[i] & 0x00ffffffu) {
+                        nonblack++;
+                    }
+                }
+                qemu_log_mask(LOG_UNIMP,
+                              "mtk-disp: OVL%d(src=0x%x) L%d mva=0x%08x (m4u=%d pa=0x%" PRIx64
+                              ") %ux%u@(%u,%u) pitch=%u fmt=%u btsw=%d swap=%d aen=%d nonblack16=%u\n",
+                              o, src_con, n, addr, ok, (uint64_t)pa, lw, lh, lx, ly,
+                              pitch, fmt, btsw, rgb_swap, alpha_en, nonblack);
+            }
+        }
+        /* Extended layers EL0..EL2 */
+        for (int e = 0; e < 3; e++) {
+            if (!(ext_con & (1u << e))) {
+                continue;
+            }
+            uint32_t lcon = disp_reg_get(s, base + OVL_EL_CON(e));
+            uint32_t sz = disp_reg_get(s, base + OVL_EL_SRC_SIZE(e));
+            uint32_t off = disp_reg_get(s, base + OVL_EL_OFFSET(e));
             uint32_t lw = sz & 0x1fff;
             uint32_t lh = (sz >> 16) & 0x1fff;
             uint32_t lx = off & 0x1fff;
             uint32_t ly = (off >> 16) & 0x1fff;
-            uint32_t fmt = (lcon >> 12) & 0xf;
-            bool rgb_swap = (lcon >> 24) & 1;
+            uint32_t lsrc = (lcon >> 28) & 0x3;
             bool alpha_en = (lcon >> 8) & 1;
             uint8_t const_alpha = lcon & 0xff;
             if (!drew_any) {
-                memset(dst, 0, dst_w * dst_h * 4);
+                memset(dst, 0, full_w * full_h * 4);
                 drew_any = true;
             }
-            if (ovl_log_cnt < 20) {
-                ovl_log_cnt++;
-                qemu_log_mask(LOG_UNIMP,
-                              "mtk-disp: OVL%d L%d addr=0x%08x %ux%u@(%u,%u) pitch=%u fmt=%u swap=%d\n",
-                              o, n, addr, lw, lh, lx, ly, pitch, fmt, rgb_swap);
+            if (lsrc != 0) {
+                uint32_t clr = disp_reg_get(s, base + OVL_EL_CLR(e));
+                disp_fill_const_layer(dst, full_w, full_h, lw, lh, lx, ly,
+                                      clr, alpha_en, const_alpha);
+                continue;
             }
-            disp_blit_layer(s, dst, dst_w, dst_h, addr, true, lw, lh, pitch,
-                            lx, ly, fmt, rgb_swap, alpha_en,
+            uint32_t addr = disp_reg_get(s, base + OVL_EL_ADDR(e));
+            if (addr == 0) {
+                continue;
+            }
+            uint32_t pitch = disp_reg_get(s, base + OVL_EL_PITCH(e)) & 0xffff;
+            uint32_t fmt = (lcon >> 12) & 0xf;
+            bool clrfmt_man = (lcon >> 23) & 1;
+            bool btsw = (lcon >> 24) & 1;
+            bool rgb_swap = (lcon >> 25) & 1;
+            disp_blit_layer(s, dst, full_w, full_h, addr, true, lw, lh, pitch,
+                            lx, ly, fmt, btsw, rgb_swap, clrfmt_man, alpha_en,
                             const_alpha ? const_alpha : 0xff);
         }
     }
 
-    /* 2. Try RDMA0 memory mode */
+    if (drew_any) {
+        s->has_ovl_frame = true;
+        s->dirty = true;
+    }
+    return drew_any;
+}
+
+static void disp_composite_frame(MtkDispState *s)
+{
+    DisplaySurface *surface = qemu_console_surface(s->con);
+    if (!surface || !s->fb_full) {
+        return;
+    }
+    uint32_t full_w = s->width;
+    uint32_t full_h = s->height;
+    uint32_t *dst = s->fb_full;
+    bool drew_any = disp_latch_ovl_frame(s);
+
+    /* 2. Retain last latched OVL frame during disp_idlemgr (WDMA0 -> RDMA0
+     *    memory mode) while DSI0 is active; clear only when DSI0 is powered off. */
+    bool dsi_on = (disp_reg_get(s, DISP_DSI0_OFF + DSI_CON_CTRL) & 0x2) != 0;
+    if (drew_any) {
+        s->has_ovl_frame = true;
+    } else if (!dsi_on) {
+        s->has_ovl_frame = false;
+        memset(dst, 0, full_w * full_h * 4);
+        drew_any = true;
+    } else if (s->has_ovl_frame) {
+        /* disp_idlemgr disabled OVL and switched to RDMA0 memory-mode copy of
+         * the last composited OVL frame: keep fb_full intact! */
+        drew_any = true;
+    }
+
     if (!drew_any) {
         uint32_t gcon = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_GLOBAL_CON);
         uint32_t raddr = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_MEM_START_ADDR);
@@ -304,18 +486,43 @@ static void disp_composite_frame(MtkDispState *s)
             uint32_t rw = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_SIZE_CON_0) & 0x1fff;
             uint32_t rh = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_SIZE_CON_1) & 0xfffff;
             uint32_t pitch = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_MEM_SRC_PITCH) & 0xffff;
-            if (rw == 0) rw = dst_w;
-            if (rh == 0) rh = dst_h;
-            disp_blit_layer(s, dst, dst_w, dst_h, raddr, true, rw, rh, pitch,
-                            0, 0, 2, false, false, 0xff);
+            if (rw == 0) rw = full_w;
+            if (rh == 0) rh = full_h;
+            disp_blit_layer(s, dst, full_w, full_h, raddr, true, rw, rh, pitch,
+                            0, 0, 2, false, false, false, false, 0xff);
             drew_any = true;
         }
     }
 
     /* 3. Fallback: direct LK / mtkfb framebuffer at 0x7c000000 (BGRA8888) */
     if (!drew_any) {
-        disp_blit_layer(s, dst, dst_w, dst_h, MT6768_FB_BASE, false, dst_w, dst_h,
-                        dst_w * 4, 0, 0, 2, false, false, 0xff);
+        disp_blit_layer(s, dst, full_w, full_h, MT6768_FB_BASE, false, full_w, full_h,
+                        full_w * 4, 0, 0, 2, false, false, false, false, 0xff);
+    }
+
+    /* Downscale 720x1600 -> 360x800 (2x2 box filter) into Cocoa DisplaySurface */
+    uint32_t out_w = surface_width(surface);
+    uint32_t out_h = surface_height(surface);
+    uint32_t *out = surface_data(surface);
+    if (out_w * 2 == full_w && out_h * 2 == full_h) {
+        for (uint32_t y = 0; y < out_h; y++) {
+            const uint32_t *r0 = dst + (y * 2) * full_w;
+            const uint32_t *r1 = r0 + full_w;
+            uint32_t *drow = out + y * out_w;
+            for (uint32_t x = 0; x < out_w; x++) {
+                uint32_t p00 = r0[x * 2], p01 = r0[x * 2 + 1];
+                uint32_t p10 = r1[x * 2], p11 = r1[x * 2 + 1];
+                uint32_t r = (((p00 >> 16) & 0xff) + ((p01 >> 16) & 0xff) +
+                              ((p10 >> 16) & 0xff) + ((p11 >> 16) & 0xff)) >> 2;
+                uint32_t g = (((p00 >> 8) & 0xff) + ((p01 >> 8) & 0xff) +
+                              ((p10 >> 8) & 0xff) + ((p11 >> 8) & 0xff)) >> 2;
+                uint32_t b = ((p00 & 0xff) + (p01 & 0xff) +
+                              (p10 & 0xff) + (p11 & 0xff)) >> 2;
+                drow[x] = (r << 16) | (g << 8) | b;
+            }
+        }
+    } else {
+        memcpy(out, dst, MIN(out_w * out_h, full_w * full_h) * 4);
     }
 
     dpy_gfx_update_full(s->con);
@@ -354,7 +561,10 @@ static void mtk_disp_vsync_cb(void *opaque)
     }
 
     disp_update_irqs(s);
-    s->dirty = true;
+    /* Re-composite at 15 Hz on idle VSYNC (OVL register writes set dirty immediately) */
+    if ((++s->vsync_div & 3u) == 0) {
+        s->dirty = true;
+    }
 
     timer_mod(s->vsync_timer,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VSYNC_PERIOD_NS);
@@ -373,6 +583,10 @@ static uint64_t mtk_disp_read(void *opaque, hwaddr addr, unsigned size)
     if (blk == DISP_OVL0_OFF || blk == DISP_OVL0_2L_OFF) {
         if (reg == 0x200 || reg == 0x240) { /* FLOW_CTRL_DBG: idle */
             return 0x1;
+        }
+    } else if (blk == DISP_DITHER0_OFF) {
+        if (reg == 0x028) { /* DISP_REG_DITHER_OUT_CNT: idle (0x10001) */
+            return 0x10001u;
         }
     } else if (blk == DISP_DSI0_OFF) {
         if (reg == DSI_STATUS) {
@@ -409,9 +623,20 @@ static void mtk_disp_write(void *opaque, hwaddr addr, uint64_t val,
             disp_update_irqs(s);
             return;
         }
+        uint32_t cur = disp_reg_get(s, addr);
+        /* Latch active OVL frame BEFORE disp_idlemgr clears OVL_SRC_CON or OVL_EN */
+        if ((reg == OVL_SRC_CON && (cur & 0xfu) && !(v & 0xfu)) ||
+            (reg == OVL_EN && (cur & 1u) && !(v & 1u))) {
+            disp_latch_ovl_frame(s);
+        }
         disp_reg_set(s, addr, v);
         if (reg == OVL_INTEN) {
             disp_update_irqs(s);
+        } else if ((reg == OVL_SRC_CON && (v & 0xfu)) ||
+                   (reg == OVL_EN && (v & 1u)) ||
+                   ((reg >= 0xf40 && reg <= 0xfbc) && (disp_reg_get(s, blk + OVL_EN) & 1u))) {
+            /* Latch newly committed OVL frame immediately on GCE CMDQ update */
+            disp_latch_ovl_frame(s);
         }
         s->dirty = true;
         return;
@@ -423,6 +648,11 @@ static void mtk_disp_write(void *opaque, hwaddr addr, uint64_t val,
             disp_reg_set(s, addr, v == 0 ? 0 : (cur & v));
             disp_update_irqs(s);
             return;
+        }
+        if (reg == RDMA_GLOBAL_CON) {
+            /* Mirror SOFT_RESET (bit 4) into RESET_STATE (bits 8..10):
+             * MT6768 ddp_rdma_ex polls 0x400 while SOFT_RESET=1, then 0x100 when cleared. */
+            v = (v & ~0x700u) | ((v & 0x10u) ? 0x400u : 0x100u);
         }
         disp_reg_set(s, addr, v);
         if (reg == RDMA_INT_ENABLE) {
@@ -465,7 +695,8 @@ static void mtk_disp_write(void *opaque, hwaddr addr, uint64_t val,
         }
         disp_reg_set(s, addr, v);
         if (reg >= 0x020 && (reg & 0x1f) == 0 && (v & 1)) {
-            /* MUTEX_EN set: trigger immediate frame refresh */
+            /* MUTEX_EN set: GCE CMDQ atomic commit strobe — latch OVL now! */
+            disp_latch_ovl_frame(s);
             s->dirty = true;
         }
         return;
@@ -522,13 +753,39 @@ static const GraphicHwOps mtk_disp_gfx_ops = {
     .gfx_update = mtk_disp_gfx_update,
 };
 
+static int mtk_disp_post_load(void *opaque, int version_id)
+{
+    MtkDispState *s = opaque;
+    s->dirty = true;
+    disp_update_irqs(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_mtk_disp = {
+    .name = "mtk-dispsys",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = mtk_disp_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VBUFFER_UINT32(regs, MtkDispState, 1, NULL, regs_bytes),
+        VMSTATE_VBUFFER_UINT32(fb_full, MtkDispState, 1, NULL, fb_bytes),
+        VMSTATE_BOOL(has_ovl_frame, MtkDispState),
+        VMSTATE_UINT32(vsync_div, MtkDispState),
+        VMSTATE_TIMER_PTR(vsync_timer, MtkDispState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 void mt6768_disp_init(MemoryRegion *sysmem, DeviceState *gic)
 {
     MtkDispState *s = g_new0(MtkDispState, 1);
-    s->regs = g_malloc0(MT6768_DISPSYS_SIZE);
+    s->regs_bytes = MT6768_DISPSYS_SIZE;
+    s->regs = g_malloc0(s->regs_bytes);
     s->row_buf = g_malloc0(16384);
     s->width = MT6768_DISP_WIDTH;
     s->height = MT6768_DISP_HEIGHT;
+    s->fb_bytes = s->width * s->height * 4;
+    s->fb_full = g_malloc0(s->fb_bytes);
     s->dirty = true;
 
     s->irq_mutex0  = qdev_get_gpio_in(gic, MT6768_IRQ_MUTEX0);
@@ -551,12 +808,14 @@ void mt6768_disp_init(MemoryRegion *sysmem, DeviceState *gic)
                           MT6768_DISPSYS_SIZE);
     memory_region_add_subregion(sysmem, MT6768_DISPSYS_BASE, mr);
 
-    /* Attach native QEMU graphic console (720x1600, 32-bit xRGB) */
+    /* Attach native QEMU graphic console (360x800 compact 9:20 phone window, 2x2 downscale) */
     s->con = graphic_console_init(NULL, 0, &mtk_disp_gfx_ops, s);
-    qemu_console_resize(s->con, s->width, s->height);
+    qemu_console_resize(s->con, s->width / 2, s->height / 2);
 
     /* 60 Hz VSYNC timer */
     s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mtk_disp_vsync_cb, s);
     timer_mod(s->vsync_timer,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VSYNC_PERIOD_NS);
+
+    vmstate_register_any(NULL, &vmstate_mtk_disp, s);
 }

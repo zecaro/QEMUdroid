@@ -15,6 +15,7 @@
 #include "system/block-backend.h"
 #include "system/dma.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "mt6768_msdc.h"
 
 /* MSDC register offsets (drivers/mmc/host/mtk-sd.c) */
@@ -435,6 +436,33 @@ static const MemoryRegionOps mtk_msdc_dev_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+static int mtk_msdc_post_load(void *opaque, int version_id)
+{
+    mtk_msdc_update_irq(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_mtk_msdc = {
+    .name = "mtk-msdc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = mtk_msdc_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, MtkMsdcDev, 0x100),
+        VMSTATE_UINT8_ARRAY(ext_csd, MtkMsdcDev, 512),
+        VMSTATE_UINT16(rca, MtkMsdcDev),
+        VMSTATE_UINT32(erase_start, MtkMsdcDev),
+        VMSTATE_UINT32(erase_end, MtkMsdcDev),
+        VMSTATE_BOOL(data_pending, MtkMsdcDev),
+        VMSTATE_BOOL(data_is_write, MtkMsdcDev),
+        VMSTATE_BOOL(data_is_extcsd, MtkMsdcDev),
+        VMSTATE_UINT64(data_lba, MtkMsdcDev),
+        VMSTATE_UINT32(data_blocks, MtkMsdcDev),
+        VMSTATE_UINT32(data_blksz, MtkMsdcDev),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 void mt6768_msdc_create(MemoryRegion *sysmem, hwaddr base, qemu_irq irq,
                         const char *name, BlockBackend *blk)
 {
@@ -456,4 +484,5 @@ void mt6768_msdc_create(MemoryRegion *sysmem, hwaddr base, qemu_irq irq,
     MemoryRegion *mr = g_new0(MemoryRegion, 1);
     memory_region_init_io(mr, NULL, &mtk_msdc_dev_ops, s, name, 0x10000);
     memory_region_add_subregion(sysmem, base, mr);
+    vmstate_register_any(NULL, &vmstate_mtk_msdc, s);
 }

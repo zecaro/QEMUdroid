@@ -8,6 +8,8 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
+#include "migration/vmstate.h"
 #include "exec/address-spaces.h"
 #include "mt6768_cmdq.h"
 
@@ -99,6 +101,7 @@ typedef struct {
     uint32_t inst_thresx;
     uint32_t mask_val;
     bool has_mask;
+    uint32_t spr[4]; /* Per-thread Special Purpose Registers (SPR0..3) */
 } MtkGceThread;
 
 typedef struct {
@@ -106,9 +109,80 @@ typedef struct {
     uint32_t gctl;
     uint32_t slot_cycles;
     uint32_t misc[0x40];
+    uint32_t gpr[16];    /* Global 32-bit GPRs R0..R15 (paired as 64-bit P0..P7) */
+    uint32_t cpr[2048];  /* Common Purpose Registers (0x8000..0x87ff) */
     uint8_t events[1024];
     qemu_irq irq;
 } MtkCmdqState;
+
+static uint32_t mtk_cmdq_reg_read(MtkCmdqState *s, MtkGceThread *t, uint16_t idx)
+{
+    if (idx < 4) {
+        return t->spr[idx];
+    }
+    if (idx >= 0x8000 && idx < 0x8800) {
+        return s->cpr[idx - 0x8000];
+    }
+    if (idx == 56) { /* CMDQ_TPR_ID: 26 MHz timer */
+        return (uint32_t)((qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) * 26ULL) / 1000ULL);
+    }
+    if (idx < 16) {
+        return s->gpr[idx];
+    }
+    if (idx >= 0x10 && idx < 0x18) {
+        return s->gpr[(idx - 0x10) * 2];
+    }
+    return 0;
+}
+
+static void mtk_cmdq_reg_write(MtkCmdqState *s, MtkGceThread *t, uint16_t idx,
+                               uint32_t val)
+{
+    if (idx < 4) {
+        t->spr[idx] = val;
+    } else if (idx >= 0x8000 && idx < 0x8800) {
+        s->cpr[idx - 0x8000] = val;
+    } else if (idx < 16) {
+        s->gpr[idx] = val;
+    } else if (idx >= 0x10 && idx < 0x18) {
+        s->gpr[(idx - 0x10) * 2] = val;
+    }
+}
+
+static uint64_t mtk_cmdq_gpr64_read(MtkCmdqState *s, uint8_t reg)
+{
+    if (reg >= 0x10 && reg < 0x18) {
+        unsigned r = (reg - 0x10) * 2;
+        return (uint64_t)s->gpr[r] | ((uint64_t)s->gpr[r + 1] << 32);
+    }
+    return s->gpr[reg & 15];
+}
+
+static void mtk_cmdq_pa_write(hwaddr pa, uint32_t val, bool masked,
+                              uint32_t mask_arg)
+{
+    if (pa == 0) {
+        return;
+    }
+    if (masked) {
+        /* CMDQ MASK instruction passes ~mask; bit=0 in mask_arg means write */
+        uint32_t wmask = ~mask_arg;
+        uint32_t cur = address_space_ldl_le(&address_space_memory, pa,
+                                            MEMTXATTRS_UNSPECIFIED, NULL);
+        val = (cur & ~wmask) | (val & wmask);
+    }
+    address_space_stl_le(&address_space_memory, pa, val,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static uint32_t mtk_cmdq_pa_read(hwaddr pa)
+{
+    if (pa == 0) {
+        return 0;
+    }
+    return address_space_ldl_le(&address_space_memory, pa,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
 
 static void mtk_cmdq_update_irq(MtkCmdqState *s)
 {
@@ -129,15 +203,7 @@ static void mtk_cmdq_mmio_write(uint8_t subsys, uint16_t offset, uint32_t val,
         return;
     }
     hwaddr pa = mt6768_gce_subsys[subsys] + (offset & ~3u);
-    if (masked) {
-        /* CMDQ MASK instruction passes ~mask; bit=0 in mask_arg means write */
-        uint32_t wmask = ~mask_arg;
-        uint32_t cur = address_space_ldl_le(&address_space_memory, pa,
-                                            MEMTXATTRS_UNSPECIFIED, NULL);
-        val = (cur & ~wmask) | (val & wmask);
-    }
-    address_space_stl_le(&address_space_memory, pa, val,
-                         MEMTXATTRS_UNSPECIFIED, NULL);
+    mtk_cmdq_pa_write(pa, val, masked, mask_arg);
 }
 
 static void mtk_cmdq_run_thread(MtkCmdqState *s, int tid)
@@ -159,34 +225,117 @@ static void mtk_cmdq_run_thread(MtkCmdqState *s, int tid)
                                              MEMTXATTRS_UNSPECIFIED, NULL);
         uint32_t lo = (uint32_t)inst;
         uint32_t hi = (uint32_t)(inst >> 32);
-        uint8_t op = (hi >> 24) & 0xff;
+        uint16_t arg_c = lo & 0xffffu;
+        uint16_t arg_b = (lo >> 16) & 0xffffu;
+        uint16_t arg_a = hi & 0xffffu;
+        uint8_t  s_op = (hi >> 16) & 0x1fu;
+        bool     arg_c_type = (hi >> 21) & 1u;
+        bool     arg_b_type = (hi >> 22) & 1u;
+        bool     arg_a_type = (hi >> 23) & 1u;
+        uint8_t  op = (hi >> 24) & 0xffu;
         uint32_t next_pc = t->curr_addr + 8;
 
         switch (op) {
-        case CMDQ_CODE_MOVE: /* 0x02: also CMDQ_CODE_MASK when subsys/dst == 0 */
-            if (((hi >> 16) & 0xff) == 0 && (hi & 0xffff) == 0) {
+        case CMDQ_CODE_MOVE: { /* 0x02: MASK when s_op==0 && arg_a==0 && !arg_a_type */
+            if (!arg_a_type && s_op == 0 && arg_a == 0) {
                 t->mask_val = lo;
                 t->has_mask = true;
+            } else if (s_op >= 0x10 && s_op < 0x18) {
+                unsigned r = (s_op - 0x10) * 2;
+                s->gpr[r] = lo;
+                s->gpr[r + 1] = arg_a;
+            } else {
+                s->gpr[s_op & 15] = lo;
             }
             break;
+        }
 
-        case CMDQ_CODE_WRITE: { /* 0x04 */
-            uint8_t subsys = (hi >> 16) & 0x1f;
-            uint16_t off = hi & 0xffff;
-            bool masked = (off & 1) && t->has_mask;
-            mtk_cmdq_mmio_write(subsys, off & ~1u, lo, masked, t->mask_val);
+        case CMDQ_CODE_READ: { /* 0x01: legacy GPR read */
+            hwaddr pa = 0;
+            if (arg_a_type) {
+                pa = mtk_cmdq_gpr64_read(s, s_op);
+            } else if (s_op < ARRAY_SIZE(mt6768_gce_subsys) &&
+                       mt6768_gce_subsys[s_op]) {
+                pa = mt6768_gce_subsys[s_op] + (arg_a & ~3u);
+            }
+            uint32_t val = mtk_cmdq_pa_read(pa);
+            if (arg_b_type) {
+                s->gpr[arg_c & 15] = val;
+            }
+            break;
+        }
+
+        case CMDQ_CODE_WRITE: { /* 0x04: legacy MMIO or GPR-indirect RAM write */
+            bool masked = (arg_a & 1) && t->has_mask;
+            uint32_t val = arg_b_type ? s->gpr[arg_c & 15] : lo;
+            if (arg_a_type) {
+                hwaddr pa = mtk_cmdq_gpr64_read(s, s_op);
+                mtk_cmdq_pa_write(pa, val, masked, t->mask_val);
+            } else {
+                mtk_cmdq_mmio_write(s_op, arg_a & ~1u, val, masked, t->mask_val);
+            }
             t->has_mask = false;
             break;
         }
 
+        case CMDQ_CODE_READ_S: { /* 0x80: GCE v3 read to SPR/CPR */
+            hwaddr pa = 0;
+            if (arg_b_type) {
+                pa = mtk_cmdq_reg_read(s, t, arg_b);
+            } else if (arg_b & 0x2) {
+                /* CMDQ_ADDR_LOW_BIT: s_op holds SPR with PA[47:16], arg_b has PA[15:0]|2 */
+                pa = ((hwaddr)mtk_cmdq_reg_read(s, t, s_op) << 16) | (arg_b & ~3u);
+            } else if (s_op < ARRAY_SIZE(mt6768_gce_subsys) &&
+                       mt6768_gce_subsys[s_op]) {
+                pa = mt6768_gce_subsys[s_op] + (arg_b & ~3u);
+            }
+            uint32_t val = mtk_cmdq_pa_read(pa);
+            mtk_cmdq_reg_write(s, t, arg_a, val);
+            break;
+        }
+
         case CMDQ_CODE_WRITE_S:
-        case CMDQ_CODE_WRITE_S_MASK: { /* 0x90 / 0x91 */
-            /* GCE v2 WRITE_S: hi[20:16] = subsys, hi[15:0] = reg offset */
-            uint8_t subsys = (hi >> 16) & 0x1f;
-            uint16_t off = hi & 0xffff;
+        case CMDQ_CODE_WRITE_S_MASK: { /* 0x90 / 0x91: GCE v3 write (MMIO or DRAM slot) */
             bool masked = (op == CMDQ_CODE_WRITE_S_MASK) && t->has_mask;
-            mtk_cmdq_mmio_write(subsys, off, lo, masked, t->mask_val);
+            uint32_t val = arg_b_type ? mtk_cmdq_reg_read(s, t, arg_b) : lo;
+            hwaddr pa = 0;
+            if (arg_a_type) {
+                pa = mtk_cmdq_reg_read(s, t, arg_a);
+            } else if (arg_a & 0x2) {
+                /* CMDQ_ADDR_LOW_BIT: s_op holds SPR with PA[47:16], arg_a has PA[15:0]|2 */
+                pa = ((hwaddr)mtk_cmdq_reg_read(s, t, s_op) << 16) | (arg_a & ~3u);
+            } else if (s_op < ARRAY_SIZE(mt6768_gce_subsys) &&
+                       mt6768_gce_subsys[s_op]) {
+                pa = mt6768_gce_subsys[s_op] + (arg_a & ~3u);
+            }
+            mtk_cmdq_pa_write(pa, val, masked, t->mask_val);
             t->has_mask = false;
+            break;
+        }
+
+        case CMDQ_CODE_LOGIC: { /* 0xa0: GCE v3 assign / ALU into SPR/CPR */
+            uint32_t res = 0;
+            if (s_op == 0 && !arg_b_type && !arg_c_type) {
+                /* CMDQ_LOGIC_ASSIGN with 32-bit immediate */
+                res = lo;
+            } else {
+                uint32_t lhs = arg_b_type ? mtk_cmdq_reg_read(s, t, arg_b) : arg_b;
+                uint32_t rhs = arg_c_type ? mtk_cmdq_reg_read(s, t, arg_c) : arg_c;
+                switch (s_op) {
+                case 0:  res = lhs; break;
+                case 1:  res = lhs + rhs; break;
+                case 2:  res = lhs - rhs; break;
+                case 3:  res = lhs * rhs; break;
+                case 8:  res = lhs ^ rhs; break;
+                case 9:  res = ~lhs; break;
+                case 10: res = lhs | rhs; break;
+                case 11: res = lhs & rhs; break;
+                case 12: res = lhs << (rhs & 31u); break;
+                case 13: res = lhs >> (rhs & 31u); break;
+                default: res = lo; break;
+                }
+            }
+            mtk_cmdq_reg_write(s, t, arg_a, res);
             break;
         }
 
@@ -197,6 +346,31 @@ static void mtk_cmdq_run_thread(MtkCmdqState *s, int tid)
             } else {
                 /* Relative jump in bytes */
                 next_pc = t->curr_addr + (int32_t)lo;
+            }
+            break;
+        }
+
+        case CMDQ_CODE_JUMP_C_ABS:
+        case CMDQ_CODE_JUMP_C_REL: { /* 0xb0 / 0xb1: conditional jump */
+            uint32_t lhs = arg_b_type ? mtk_cmdq_reg_read(s, t, arg_b) : arg_b;
+            uint32_t rhs = arg_c_type ? mtk_cmdq_reg_read(s, t, arg_c) : arg_c;
+            bool take = false;
+            switch (s_op) {
+            case 0: take = (lhs == rhs); break;
+            case 1: take = (lhs != rhs); break;
+            case 2: take = (lhs >= rhs); break;
+            case 3: take = (lhs <= rhs); break;
+            case 4: take = (lhs > rhs); break;
+            case 5: take = (lhs < rhs); break;
+            default: break;
+            }
+            if (take) {
+                uint32_t target = arg_a_type ? mtk_cmdq_reg_read(s, t, arg_a) : arg_a;
+                if (op == CMDQ_CODE_JUMP_C_ABS) {
+                    next_pc = target;
+                } else {
+                    next_pc = t->curr_addr + (int32_t)target;
+                }
             }
             break;
         }
@@ -219,11 +393,6 @@ static void mtk_cmdq_run_thread(MtkCmdqState *s, int tid)
         }
 
         case CMDQ_CODE_POLL:
-        case CMDQ_CODE_READ:
-        case CMDQ_CODE_READ_S:
-        case CMDQ_CODE_LOGIC:
-        case CMDQ_CODE_JUMP_C_ABS:
-        case CMDQ_CODE_JUMP_C_REL:
         default:
             break;
         }
@@ -376,6 +545,52 @@ static const MemoryRegionOps mtk_cmdq_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static const VMStateDescription vmstate_gce_thread = {
+    .name = "mtk-gce-thread",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(enable, MtkGceThread),
+        VMSTATE_UINT32(suspend, MtkGceThread),
+        VMSTATE_UINT32(irq_status, MtkGceThread),
+        VMSTATE_UINT32(irq_enable, MtkGceThread),
+        VMSTATE_UINT32(curr_addr, MtkGceThread),
+        VMSTATE_UINT32(end_addr, MtkGceThread),
+        VMSTATE_UINT32(wait_token, MtkGceThread),
+        VMSTATE_UINT32(cfg, MtkGceThread),
+        VMSTATE_UINT32(inst_cycles, MtkGceThread),
+        VMSTATE_UINT32(inst_thresx, MtkGceThread),
+        VMSTATE_UINT32(mask_val, MtkGceThread),
+        VMSTATE_BOOL(has_mask, MtkGceThread),
+        VMSTATE_UINT32_ARRAY(spr, MtkGceThread, 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int mtk_cmdq_post_load(void *opaque, int version_id)
+{
+    mtk_cmdq_update_irq(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_mtk_cmdq = {
+    .name = "mtk-gce-cmdq",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = mtk_cmdq_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(thr, MtkCmdqState, MT6768_GCE_NUM_THREADS, 1,
+                             vmstate_gce_thread, MtkGceThread),
+        VMSTATE_UINT32(gctl, MtkCmdqState),
+        VMSTATE_UINT32(slot_cycles, MtkCmdqState),
+        VMSTATE_UINT32_ARRAY(misc, MtkCmdqState, 0x40),
+        VMSTATE_UINT32_ARRAY(gpr, MtkCmdqState, 16),
+        VMSTATE_UINT32_ARRAY(cpr, MtkCmdqState, 2048),
+        VMSTATE_UINT8_ARRAY(events, MtkCmdqState, 1024),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 void mt6768_cmdq_create(MemoryRegion *sysmem, qemu_irq irq)
 {
     MtkCmdqState *s = g_new0(MtkCmdqState, 1);
@@ -384,4 +599,5 @@ void mt6768_cmdq_create(MemoryRegion *sysmem, qemu_irq irq)
     memory_region_init_io(mr, NULL, &mtk_cmdq_ops, s, "mtk-gce-cmdq",
                           MT6768_GCE_SIZE);
     memory_region_add_subregion(sysmem, MT6768_GCE_BASE, mr);
+    vmstate_register_any(NULL, &vmstate_mtk_cmdq, s);
 }

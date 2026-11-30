@@ -10,6 +10,11 @@ arm_ss.add(when: 'CONFIG_MT6768_A05M', if_true: files(
   'mt6768_cmdq.c',
   'mt6768_disp.c',
   'mt6768_mali.c',
+  'mt6768_mali_exec.c',
+  'mt6768_mali_bifrost.c',
+  'mt6768_mali_mem.c',
+  'mt6768_mali_raster.c',
+  'mt6768_input.c',
   'mt6768_a05m.c',
 ))
 arm_ss.add(when: 'CONFIG_ACPI', if_true: files('virt-acpi-build.c'))

@@ -13,8 +13,10 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "exec/address-spaces.h"
 #include "mt6768_mali.h"
+#include "mt6768_mali_gpu.h"
 
 #define MT6768_MALI_BASE        0x13040000
 #define MT6768_MALI_SIZE        0x00004000
@@ -23,8 +25,8 @@
 #define MT6768_IRQ_MALI_MMU     0x113
 #define MT6768_IRQ_MALI_JOB     0x114
 
-/* Mali-G52 MC2 hardware identity (arch 7.2.1, product 2 -> 0x7002 Mali-G52 r0p0) */
-#define MALI_G52_GPU_ID         0x72120000u
+/* Real MT6768 Mali-G52 MC2 hardware identity (arch 7.4.0 r1p0 status 0) */
+#define MALI_G52_GPU_ID         0x74021000u
 #define MALI_NUM_AS             8
 #define MALI_NUM_JS             3
 
@@ -165,6 +167,7 @@
 #define MALI_JOB_TILER          7
 #define MALI_JOB_FUSED          8
 #define MALI_JOB_FRAGMENT       9
+#define MALI_JOB_IDVS           10
 
 typedef struct {
     uint64_t transtab;
@@ -187,7 +190,7 @@ typedef struct {
     uint32_t flush_id_next;
 } MaliJsState;
 
-typedef struct {
+struct MtkMaliState {
     qemu_irq irq_gpu;
     qemu_irq irq_mmu;
     qemu_irq irq_job;
@@ -214,7 +217,8 @@ typedef struct {
     uint64_t frag_jobs;
     uint64_t tiler_jobs;
     uint32_t trace_cnt;
-} MtkMaliState;
+    uint32_t as_trace_cnt;
+};
 
 static void mali_update_irqs(MtkMaliState *s)
 {
@@ -278,7 +282,7 @@ static bool mali_mmu_translate(MtkMaliState *s, unsigned as_nr, uint64_t va,
     return false;
 }
 
-static bool mali_va_read(MtkMaliState *s, unsigned as_nr, uint64_t va,
+bool mt6768_mali_va_read(MtkMaliState *s, unsigned as_nr, uint64_t va,
                          void *buf, size_t len)
 {
     uint8_t *dst = buf;
@@ -298,7 +302,7 @@ static bool mali_va_read(MtkMaliState *s, unsigned as_nr, uint64_t va,
     return true;
 }
 
-static bool mali_va_write(MtkMaliState *s, unsigned as_nr, uint64_t va,
+bool mt6768_mali_va_write(MtkMaliState *s, unsigned as_nr, uint64_t va,
                           const void *buf, size_t len)
 {
     const uint8_t *src = buf;
@@ -330,22 +334,12 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
 
     while (jc && count++ < 1024) {
         uint32_t hdr[16] = { 0 };
-        if (!mali_va_read(s, as_nr, jc, hdr, sizeof(hdr))) {
+        if (!mt6768_mali_va_read(s, as_nr, jc, hdr, sizeof(hdr))) {
             qemu_log_mask(LOG_UNIMP, "mali-g52: JS%u AS%u fault reading JC 0x%"
                           PRIx64 "\n", js_nr, as_nr, jc);
             break;
         }
 
-        /* Bifrost Job Header (32 bytes):
-         *   w0: exception_status
-         *   w1: first_incomplete_task
-         *   w2..3: fault_pointer
-         *   w4: [0]=is_64bit, [7:1]=job_type, [8]=barrier, [9]=inv_cache,
-         *       [10]=suppress_prefetch, [11]=enable_32bit_idx, [13:12]=desc_size
-         *   w5: [15:0]=index, [31:16]=dep1
-         *   w6: [15:0]=dep2 (or next_job_32 if !is_64bit)
-         *   w6..7: next_job_64 (at offset +0x18 when is_64bit)
-         */
         uint32_t flags = hdr[4];
         bool is_64 = (flags & 1) != 0;
         uint32_t job_type = (flags >> 1) & 0x7f;
@@ -357,11 +351,13 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
 
         switch (job_type) {
         case MALI_JOB_NULL:
+            break;
         case MALI_JOB_CACHE_FLUSH:
+            mali_mem_invalidate_caches();
+            mali_bifrost_invalidate_shaders();
             break;
 
         case MALI_JOB_WRITE_VALUE: {
-            /* Payload at +0x20: u64 address, u32 type (0=immediate0, 1=cycle, 2=ts, 3=zero) */
             uint64_t dst_va = (uint64_t)hdr[8] | ((uint64_t)hdr[9] << 32);
             uint32_t wtype = hdr[10] & 0xff;
             uint64_t val = 0;
@@ -372,38 +368,22 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
                                13000000, NANOSECONDS_PER_SECOND);
             }
             if (dst_va) {
-                mali_va_write(s, as_nr, dst_va, &val, sizeof(val));
+                mt6768_mali_va_write(s, as_nr, dst_va, &val, sizeof(val));
             }
             break;
         }
 
-        case MALI_JOB_FRAGMENT: {
+        case MALI_JOB_FRAGMENT:
             s->frag_jobs++;
-            uint32_t min_tile = hdr[8];
-            uint32_t max_tile = hdr[9];
-            uint64_t fbd_va = ((uint64_t)hdr[10] | ((uint64_t)hdr[11] << 32)) & ~0x3fULL;
-            if (s->frag_jobs <= 20) {
-                qemu_log_mask(LOG_UNIMP,
-                              "mali-g52: FRAGMENT #%llu AS%u JC=0x%" PRIx64
-                              " tiles=[%u,%u..%u,%u] FBD=0x%" PRIx64 "\n",
-                              (unsigned long long)s->frag_jobs, as_nr, jc,
-                              min_tile & 0xfff, (min_tile >> 16) & 0xfff,
-                              max_tile & 0xfff, (max_tile >> 16) & 0xfff,
-                              fbd_va);
-            }
+            mt6768_mali_exec_fragment(s, as_nr, jc);
             break;
-        }
 
         case MALI_JOB_TILER:
         case MALI_JOB_VERTEX:
         case MALI_JOB_COMPUTE:
+        case MALI_JOB_IDVS:
             s->tiler_jobs++;
-            if (s->tiler_jobs <= 20) {
-                qemu_log_mask(LOG_UNIMP,
-                              "mali-g52: JOB type=%u #%llu AS%u JC=0x%" PRIx64 "\n",
-                              job_type, (unsigned long long)s->tiler_jobs,
-                              as_nr, jc);
-            }
+            mt6768_mali_exec_tiler(s, as_nr, job_type, jc);
             break;
 
         default:
@@ -415,7 +395,7 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
 
         /* Mark descriptor done (exception_status = 0x01) */
         uint32_t done = 0x01;
-        mali_va_write(s, as_nr, jc, &done, sizeof(done));
+        mt6768_mali_va_write(s, as_nr, jc, &done, sizeof(done));
 
         if (next_jc == jc) {
             break;
@@ -441,8 +421,8 @@ static uint64_t mtk_mali_read(void *opaque, hwaddr addr, unsigned size)
     if (addr < 0x1000) {
         switch (addr) {
         case GPU_ID:             return MALI_G52_GPU_ID;
-        case L2_FEATURES:        return 0x07120406u; /* 256B bus, 256KiB, 4-way, 64B line */
-        case CORE_FEATURES:      return 0x00000002u; /* Mali-G52: 8-wide warps */
+        case L2_FEATURES:        return 0x07120206u; /* 128-bit bus, 256KiB, 4-way, 64B line */
+        case CORE_FEATURES:      return 0x00000002u; /* Mali-G52 r1p0: 8-wide warps */
         case TILER_FEATURES:     return 0x00000809u;
         case MEM_FEATURES:       return 0x00000001u; /* coherent core group */
         case MMU_FEATURES:       return 0x00002830u; /* 48-bit VA, 40-bit PA */
@@ -475,10 +455,10 @@ static uint64_t mtk_mali_read(void *opaque, hwaddr addr, unsigned size)
         case THREAD_MAX_THREADS:   return 0x00000180u;
         case THREAD_MAX_WORKGROUP: return 0x00000180u;
         case THREAD_MAX_BARRIER:   return 0x00000180u;
-        case THREAD_FEATURES:      return 0x00101000u;
-        case TEXTURE_FEATURES_0:   return 0xffffffffu;
+        case THREAD_FEATURES:      return 0x0c044000u; /* 16384 regs, 4 taskq, split=12 */
+        case TEXTURE_FEATURES_0:   return 0x00fe001eu;
         case TEXTURE_FEATURES_1:   return 0x0000ffffu;
-        case TEXTURE_FEATURES_2:   return 0x0000ffffu;
+        case TEXTURE_FEATURES_2:   return 0x00009f81u;
         case TEXTURE_FEATURES_3:   return 0x00000000u;
         case JS0_FEATURES:         return 0x0000020eu; /* NULL|WV|CF|FRAG */
         case JS1_FEATURES:         return 0x000001feu; /* NULL|WV|CF|COMP|VERT|GEOM|TILER|FUSED */
@@ -503,7 +483,7 @@ static uint64_t mtk_mali_read(void *opaque, hwaddr addr, unsigned size)
         case STACK_PWRTRANS_HI:    return 0;
         case COHERENCY_FEATURES:   return 0x80000001u; /* NONE | ACE_LITE */
         case COHERENCY_ENABLE:     return s->coherency_enable;
-        case THREAD_TLS_ALLOC:     return 0x00000180u;
+        case THREAD_TLS_ALLOC:     return 0x00000300u;
         default:
             if (addr < sizeof(s->regs_extra)) {
                 return s->regs_extra[addr >> 2];
@@ -625,8 +605,13 @@ static void mtk_mali_write(void *opaque, hwaddr addr, uint64_t val,
             return;
         case SHADER_PWRON_LO:
             s->shader_ready |= (v & 0x3u);
+            if (v & 0x3u) {
+                /* Bifrost HW dependency: shader cores implicitly power on L2 & core stack */
+                s->l2_ready |= 0x1u;
+                s->stack_ready |= 0x1u;
+            }
             s->gpu_irq_rawstat |= GPU_IRQ_POWER_CHANGED | GPU_IRQ_POWER_CHANGED_ALL;
-            if (s->trace_cnt < 80) {
+            if (s->trace_cnt < 120) {
                 s->trace_cnt++;
                 qemu_log_mask(LOG_UNIMP, "mali-g52: SHADER_PWRON=0x%x ready=0x%x\n",
                               v, s->shader_ready);
@@ -635,6 +620,10 @@ static void mtk_mali_write(void *opaque, hwaddr addr, uint64_t val,
             return;
         case TILER_PWRON_LO:
             s->tiler_ready |= (v & 0x1u);
+            if (v & 0x1u) {
+                /* Bifrost HW dependency: tiler implicitly powers on L2 cache */
+                s->l2_ready |= 0x1u;
+            }
             s->gpu_irq_rawstat |= GPU_IRQ_POWER_CHANGED | GPU_IRQ_POWER_CHANGED_ALL;
             mali_update_irqs(s);
             return;
@@ -807,8 +796,10 @@ static void mtk_mali_write(void *opaque, hwaddr addr, uint64_t val,
                 as->transcfg = (as->transcfg & 0xffffffffULL) | ((uint64_t)v << 32);
                 break;
             case AS_COMMAND:
-                if (s->trace_cnt < 80) {
-                    s->trace_cnt++;
+                mali_mem_invalidate_caches();
+                mali_bifrost_invalidate_shaders();
+                if (s->as_trace_cnt < 12 && as->transtab != 0) {
+                    s->as_trace_cnt++;
                     qemu_log_mask(LOG_UNIMP,
                                   "mali-g52: AS%u CMD=%u TRANSTAB=0x%" PRIx64
                                   " TRANSCFG=0x%" PRIx64 "\n",
@@ -829,6 +820,74 @@ static const MemoryRegionOps mtk_mali_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static const VMStateDescription vmstate_mali_as = {
+    .name = "mtk-mali-as",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(transtab, MaliAsState),
+        VMSTATE_UINT64(memattr, MaliAsState),
+        VMSTATE_UINT64(lockaddr, MaliAsState),
+        VMSTATE_UINT64(transcfg, MaliAsState),
+        VMSTATE_UINT32(faultstatus, MaliAsState),
+        VMSTATE_UINT64(faultaddr, MaliAsState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mali_js = {
+    .name = "mtk-mali-js",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(head, MaliJsState),
+        VMSTATE_UINT64(tail, MaliJsState),
+        VMSTATE_UINT64(affinity, MaliJsState),
+        VMSTATE_UINT32(config, MaliJsState),
+        VMSTATE_UINT32(status, MaliJsState),
+        VMSTATE_UINT64(head_next, MaliJsState),
+        VMSTATE_UINT64(affinity_next, MaliJsState),
+        VMSTATE_UINT32(config_next, MaliJsState),
+        VMSTATE_UINT32(flush_id_next, MaliJsState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int mtk_mali_post_load(void *opaque, int version_id)
+{
+    MtkMaliState *s = opaque;
+    mali_mem_invalidate_caches();
+    mali_bifrost_invalidate_shaders();
+    mali_update_irqs(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_mtk_mali = {
+    .name = "mtk-mali-g52",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = mtk_mali_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(gpu_irq_rawstat, MtkMaliState),
+        VMSTATE_UINT32(gpu_irq_mask, MtkMaliState),
+        VMSTATE_UINT32(job_irq_rawstat, MtkMaliState),
+        VMSTATE_UINT32(job_irq_mask, MtkMaliState),
+        VMSTATE_UINT32(mmu_irq_rawstat, MtkMaliState),
+        VMSTATE_UINT32(mmu_irq_mask, MtkMaliState),
+        VMSTATE_UINT32(shader_ready, MtkMaliState),
+        VMSTATE_UINT32(tiler_ready, MtkMaliState),
+        VMSTATE_UINT32(l2_ready, MtkMaliState),
+        VMSTATE_UINT32(stack_ready, MtkMaliState),
+        VMSTATE_UINT32(coherency_enable, MtkMaliState),
+        VMSTATE_UINT32_ARRAY(regs_extra, MtkMaliState, 0x400),
+        VMSTATE_STRUCT_ARRAY(as, MtkMaliState, MALI_NUM_AS, 1,
+                             vmstate_mali_as, MaliAsState),
+        VMSTATE_STRUCT_ARRAY(js, MtkMaliState, MALI_NUM_JS, 1,
+                             vmstate_mali_js, MaliJsState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 void mt6768_mali_init(MemoryRegion *sysmem, DeviceState *gic)
 {
     MtkMaliState *s = g_new0(MtkMaliState, 1);
@@ -840,4 +899,5 @@ void mt6768_mali_init(MemoryRegion *sysmem, DeviceState *gic)
     memory_region_init_io(mr, NULL, &mtk_mali_ops, s, "mtk-mali-g52",
                           MT6768_MALI_SIZE);
     memory_region_add_subregion(sysmem, MT6768_MALI_BASE, mr);
+    vmstate_register_any(NULL, &vmstate_mtk_mali, s);
 }

@@ -31,6 +31,7 @@
 #include "mt6768_cmdq.h"
 #include "mt6768_disp.h"
 #include "mt6768_mali.h"
+#include "mt6768_input.h"
 
 #define TYPE_MT6768_A55_CPU     ARM_CPU_TYPE_NAME("mt6768-a55")
 
@@ -132,6 +133,15 @@ static void mt6768_modify_dtb(const struct arm_boot_info *info, void *fdt)
             fdt_setprop(fdt, fb, "no-map", NULL, 0);
         }
     }
+
+    /* Disable raw camera_hw node (board DTBO sensor I2C nodes absent -> avoids NULL pclient oops) */
+    off = fdt_path_offset(fdt, "/kd_camera_hw1@1a040000");
+    if (off >= 0) {
+        fdt_setprop_string(fdt, off, "status", "disabled");
+    }
+
+    /* Inject FocalTech FT8057S touchscreen on SPI2 + MediaTek keypad */
+    mt6768_input_inject_dtb(fdt);
 
     /* Protect resident ATF (0x4CE00000), TEEGRIS (0x70000000), and TZAR (0x72000000) RAM */
     if (info->psci_conduit == QEMU_PSCI_CONDUIT_DISABLED) {
@@ -290,6 +300,7 @@ static void mt6768_a05m_init(MachineState *machine)
     mt6768_cmdq_create(sysmem, qdev_get_gpio_in(gic, 0xaa));
     mt6768_disp_init(sysmem, gic);
     mt6768_mali_init(sysmem, gic);
+    mt6768_input_init(sysmem, gic);
     mt6768_msdc_create(sysmem, MT6768_MSDC0_BASE,
                        qdev_get_gpio_in(gic, MT6768_IRQ_MSDC0),
                        "mtk-msdc0", blk_by_name("emmc"));

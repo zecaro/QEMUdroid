@@ -179,8 +179,12 @@ static void mt6768_tee_populate_handoff(const Mt6768TeeConfig *cfg,
      *       (r1 = kernel_entry, r2 = dtb_addr, r3 = 0, r4 = 1) so ATF switches
      *       from LK stage -> Kernel stage and ERETs into 64-bit Linux.
      */
-    uint32_t kernel_entry = (uint32_t)cfg->bootinfo->entry;
-    uint32_t dtb_addr = (uint32_t)cfg->bootinfo->dtb_start;
+    uint32_t kernel_entry = cfg->proxy_entry
+        ? (uint32_t)cfg->proxy_entry
+        : (uint32_t)cfg->bootinfo->entry;
+    uint32_t dtb_addr = cfg->proxy_entry
+        ? 0u
+        : (uint32_t)cfg->bootinfo->dtb_start;
     uint32_t tramp[] = {
         cpu_to_le32(tzar_size ? 0xe59f002cu : 0xe320f000u), /* 0x00: ldr r0, [pc, #0x2c] (or nop) */
         cpu_to_le32(tzar_size ? 0xe59f102cu : 0xe320f000u), /* 0x04: ldr r1, [pc, #0x2c] */
@@ -203,6 +207,52 @@ static void mt6768_tee_populate_handoff(const Mt6768TeeConfig *cfg,
         cpu_to_le32(dtb_addr),                              /* 0x48: dtb_addr */
     };
     write_guest_mem(MT6768_BL33_TRAMP_BASE, tramp, sizeof(tramp));
+
+    /*
+     * 7. In hybrid HVF tee-sidecar mode, install the 64-bit NS-EL1 SMC proxy
+     *    loop at cfg->proxy_entry (0x4C401000). Each sidecar CPU blocks on its
+     *    per-CPU mailbox @ 0x10290000 + (cpu_id << 8), loads x0..x7, invokes a
+     *    real `smc #0` into ATF EL3 -> TEEGRIS S-EL1, stores x0..x7 back, and
+     *    rings DONE_REPLY (+0x48).
+     */
+    if (cfg->proxy_entry) {
+        static const uint32_t proxy_loop[] = {
+            0xd53800a9u, /* mrs  x9, MPIDR_EL1 */
+            0xd3483d29u, /* ubfx x9, x9, #8, #8 */
+            0xd2a2052au, /* movz x10, #0x1029, lsl #16 */
+            0x8b09214au, /* add  x10, x10, x9, lsl #8 */
+            0xf940214bu, /* ldr  x11, [x10, #0x40] (WAIT_CMD) */
+            0xb4ffffebu, /* cbz  x11, wait_loop */
+            0xf9400140u, /* ldr  x0,  [x10, #0x00] */
+            0xf9400541u, /* ldr  x1,  [x10, #0x08] */
+            0xf9400942u, /* ldr  x2,  [x10, #0x10] */
+            0xf9400d43u, /* ldr  x3,  [x10, #0x18] */
+            0xf9401144u, /* ldr  x4,  [x10, #0x20] */
+            0xf9401545u, /* ldr  x5,  [x10, #0x28] */
+            0xf9401946u, /* ldr  x6,  [x10, #0x30] */
+            0xf9401d47u, /* ldr  x7,  [x10, #0x38] */
+            0xd4000003u, /* smc  #0 */
+            0xd53800a9u, /* mrs  x9, MPIDR_EL1 */
+            0xd3483d29u, /* ubfx x9, x9, #8, #8 */
+            0xd2a2052au, /* movz x10, #0x1029, lsl #16 */
+            0x8b09214au, /* add  x10, x10, x9, lsl #8 */
+            0xf9000140u, /* str  x0,  [x10, #0x00] */
+            0xf9000541u, /* str  x1,  [x10, #0x08] */
+            0xf9000942u, /* str  x2,  [x10, #0x10] */
+            0xf9000d43u, /* str  x3,  [x10, #0x18] */
+            0xf9001144u, /* str  x4,  [x10, #0x20] */
+            0xf9001545u, /* str  x5,  [x10, #0x28] */
+            0xf9001946u, /* str  x6,  [x10, #0x30] */
+            0xf9001d47u, /* str  x7,  [x10, #0x38] */
+            0xf9002540u, /* str  x0,  [x10, #0x48] (DONE_REPLY) */
+            0x17ffffe4u, /* b    loop */
+        };
+        uint32_t proxy_le[ARRAY_SIZE(proxy_loop)];
+        for (size_t i = 0; i < ARRAY_SIZE(proxy_loop); i++) {
+            proxy_le[i] = cpu_to_le32(proxy_loop[i]);
+        }
+        write_guest_mem(cfg->proxy_entry, proxy_le, sizeof(proxy_le));
+    }
 }
 
 static void mt6768_tee_reset(void *opaque)
@@ -232,12 +282,12 @@ static void mt6768_tee_reset(void *opaque)
             "mt6768-tee: EL3 boot armed (ATF=%zuB @ 0x%" PRIx64
             ", TEE=%zuB @ 0x%" PRIx64
             ", TZAR=%zuB @ 0x%" PRIx64
-            ", kernel=0x%" PRIx64 ", dtb=0x%" PRIx64 ")\n",
+            ", entry=0x%" PRIx64 ", dtb=0x%" PRIx64 ")\n",
             atf_sz, (uint64_t)MT6768_ATF_BASE,
             tee_sz, (uint64_t)MT6768_TEE_BASE,
             tzar_sz, (uint64_t)MT6768_TZAR_BASE,
-            (uint64_t)cfg->bootinfo->entry,
-            (uint64_t)cfg->bootinfo->dtb_start);
+            cfg->proxy_entry ? cfg->proxy_entry : (uint64_t)cfg->bootinfo->entry,
+            cfg->proxy_entry ? 0ULL : (uint64_t)cfg->bootinfo->dtb_start);
 }
 
 void mt6768_tee_register_reset(Mt6768TeeConfig *cfg)

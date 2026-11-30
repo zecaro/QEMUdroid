@@ -31,6 +31,7 @@ typedef struct Mt6768TeeConfig {
     const char *tzar_path;
     struct arm_boot_info *bootinfo;
     uint64_t ram_size;
+    uint64_t proxy_entry; /* Non-zero in hybrid HVF tee-sidecar mode */
 } Mt6768TeeConfig;
 
 #define MT6768_DXCC_BASE        0x10210000ULL

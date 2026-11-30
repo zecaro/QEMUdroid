@@ -7,6 +7,7 @@ arm_ss.add(when: 'CONFIG_MT6768_A05M', if_true: files(
   'mt6768_pmic.c',
   'mt6768_msdc.c',
   'mt6768_tee.c',
+  'mt6768_tee_bridge.c',
   'mt6768_cmdq.c',
   'mt6768_disp.c',
   'mt6768_mali.c',

@@ -22,12 +22,14 @@
 #include "hw/intc/arm_gicv3_common.h"
 #include "exec/address-spaces.h"
 #include "system/block-backend.h"
+#include "system/hvf.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "mt6768_soc.h"
 #include "mt6768_pmic.h"
 #include "mt6768_msdc.h"
 #include "mt6768_tee.h"
+#include "mt6768_tee_bridge.h"
 #include "mt6768_cmdq.h"
 #include "mt6768_disp.h"
 #include "mt6768_mali.h"
@@ -58,6 +60,8 @@
 #define PPI_TIMER_VIRT          (16 + 11)
 #define PPI_TIMER_SEC           (16 + 13)
 #define PPI_TIMER_PHYS          (16 + 14)
+
+static bool mt6768_reserve_tee_ram;
 
 /* Emulate MediaTek LK bootloader DTB fixups in RAM (ROM remains untouched) */
 static void mt6768_modify_dtb(const struct arm_boot_info *info, void *fdt)
@@ -143,8 +147,25 @@ static void mt6768_modify_dtb(const struct arm_boot_info *info, void *fdt)
     /* Inject FocalTech FT8057S touchscreen on SPI2 + MediaTek keypad */
     mt6768_input_inject_dtb(fdt);
 
-    /* Protect resident ATF (0x4CE00000), TEEGRIS (0x70000000), and TZAR (0x72000000) RAM */
-    if (info->psci_conduit == QEMU_PSCI_CONDUIT_DISABLED) {
+    /* HVF host CPU adjustments (Apple Silicon 24 MHz arch_timer, no ARM DSU PMU) */
+    if (hvf_enabled()) {
+        off = fdt_path_offset(fdt, "/dsu-pmu-0");
+        if (off >= 0) {
+            fdt_setprop_string(fdt, off, "status", "disabled");
+        }
+        off = fdt_path_offset(fdt, "/timer");
+        if (off >= 0 && first_cpu) {
+            uint64_t freq = ARM_CPU(first_cpu)->gt_cntfrq_hz;
+            if (freq) {
+                uint32_t freq_be = cpu_to_be32((uint32_t)freq);
+                fdt_setprop(fdt, off, "clock-frequency", &freq_be, sizeof(freq_be));
+            }
+        }
+    }
+
+    /* Protect resident ATF (0x4CE00000), TEEGRIS (0x70000000), TZAR (0x72000000), and proxy stub */
+    if (info->psci_conduit == QEMU_PSCI_CONDUIT_DISABLED || mt6768_reserve_tee_ram) {
+        fdt_add_mem_rsv(fdt, MT6768_BL33_TRAMP_BASE, 0x10000ULL);
         fdt_add_mem_rsv(fdt, MT6768_ATF_ARG_BASE, MT6768_ATF_RSVD_SIZE);
         fdt_add_mem_rsv(fdt, MT6768_TEE_BASE, MT6768_TEE_SIZE);
         fdt_add_mem_rsv(fdt, MT6768_TZAR_BASE, MT6768_TZAR_MAX_SIZE);
@@ -163,6 +184,8 @@ struct Mt6768MachineState {
     char *atf_path;
     char *tee_path;
     char *tzar_path;
+    char *tee_sidecar;
+    char *tee_client;
 };
 
 static char *mt6768_get_atf(Object *obj, Error **errp)
@@ -201,13 +224,41 @@ static void mt6768_set_tzar(Object *obj, const char *val, Error **errp)
     s->tzar_path = g_strdup(val);
 }
 
+static char *mt6768_get_tee_sidecar(Object *obj, Error **errp)
+{
+    return g_strdup(MT6768_A05M_MACHINE(obj)->tee_sidecar);
+}
+
+static void mt6768_set_tee_sidecar(Object *obj, const char *val, Error **errp)
+{
+    Mt6768MachineState *s = MT6768_A05M_MACHINE(obj);
+    g_free(s->tee_sidecar);
+    s->tee_sidecar = g_strdup(val);
+}
+
+static char *mt6768_get_tee_client(Object *obj, Error **errp)
+{
+    return g_strdup(MT6768_A05M_MACHINE(obj)->tee_client);
+}
+
+static void mt6768_set_tee_client(Object *obj, const char *val, Error **errp)
+{
+    Mt6768MachineState *s = MT6768_A05M_MACHINE(obj);
+    g_free(s->tee_client);
+    s->tee_client = g_strdup(val);
+}
+
 static void mt6768_a05m_init(MachineState *machine)
 {
     Mt6768MachineState *s = MT6768_A05M_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     unsigned int smp_cpus = machine->smp.cpus;
-    bool secure_mode = (s->atf_path && s->atf_path[0] &&
+    bool sidecar_mode = (s->tee_sidecar && s->tee_sidecar[0]);
+    bool tee_client_mode = (s->tee_client && s->tee_client[0]);
+    bool secure_mode = !hvf_enabled() &&
+                       (s->atf_path && s->atf_path[0] &&
                         s->tee_path && s->tee_path[0]);
+    mt6768_reserve_tee_ram = tee_client_mode;
     DeviceState *gic;
     SysBusDevice *gicbus;
     QList *redist_region_count;
@@ -231,14 +282,20 @@ static void mt6768_a05m_init(MachineState *machine)
         mt6768_dvfsp_create(sysmem);
     }
 
-    /* 2. CPUs (matching DTB reg = 0x000..0x700 and 13 MHz cntfrq) */
+    /* 2. CPUs (matching DTB reg = 0x000..0x700 and 13 MHz cntfrq under TCG) */
+    const char *cpu_type = machine->cpu_type;
+    if (hvf_enabled() && strcmp(cpu_type, TYPE_MT6768_A55_CPU) == 0) {
+        cpu_type = ARM_CPU_TYPE_NAME("host");
+    }
     for (unsigned int i = 0; i < smp_cpus; i++) {
-        Object *cpuobj = object_new(machine->cpu_type);
+        Object *cpuobj = object_new(cpu_type);
         CPUState *cs = CPU(cpuobj);
 
         cs->cpu_index = i;
         object_property_set_int(cpuobj, "mp-affinity", i << 8, &error_fatal);
-        object_property_set_int(cpuobj, "cntfrq", 13000000, &error_fatal);
+        if (!hvf_enabled() && object_property_find(cpuobj, "cntfrq")) {
+            object_property_set_int(cpuobj, "cntfrq", 13000000, &error_fatal);
+        }
         if (object_property_find(cpuobj, "has_el3")) {
             object_property_set_bool(cpuobj, "has_el3", secure_mode, &error_fatal);
         }
@@ -293,10 +350,24 @@ static void mt6768_a05m_init(MachineState *machine)
                            qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
     }
 
-    /* 4. SoC Peripherals, PMIC/SSPM/EEM, DXCC-312, MSDC0/1, GCE/CMDQ, Display */
+    /* 4. SoC Peripherals, PMIC/SSPM/EEM, DXCC-312, (+ full Android devices when not sidecar) */
     mt6768_soc_init(sysmem, gic, secure_mode);
     mt6768_pmic_init(sysmem, gic);
     mt6768_dxcc_create(sysmem);
+
+    if (sidecar_mode) {
+        mt6768_tee_bridge_server_init(sysmem, gic, s->tee_sidecar);
+        Mt6768TeeConfig *tcfg = g_new0(Mt6768TeeConfig, 1);
+        tcfg->atf_path = s->atf_path;
+        tcfg->tee_path = s->tee_path;
+        tcfg->tzar_path = s->tzar_path;
+        tcfg->bootinfo = &s->bootinfo;
+        tcfg->ram_size = machine->ram_size;
+        tcfg->proxy_entry = MT6768_TEE_PROXY_BASE;
+        mt6768_tee_register_reset(tcfg);
+        return;
+    }
+
     mt6768_cmdq_create(sysmem, qdev_get_gpio_in(gic, 0xaa));
     mt6768_disp_init(sysmem, gic);
     mt6768_mali_init(sysmem, gic);
@@ -316,6 +387,10 @@ static void mt6768_a05m_init(MachineState *machine)
                                            : QEMU_PSCI_CONDUIT_SMC;
     s->bootinfo.modify_dtb = mt6768_modify_dtb;
     arm_load_kernel(ARM_CPU(first_cpu), machine, &s->bootinfo);
+
+    if (tee_client_mode) {
+        mt6768_tee_bridge_client_init(s->tee_client);
+    }
 
     if (secure_mode) {
         Mt6768TeeConfig *tcfg = g_new0(Mt6768TeeConfig, 1);
@@ -343,6 +418,10 @@ static void mt6768_a05m_class_init(ObjectClass *oc, void *data)
     object_class_property_add_str(oc, "atf", mt6768_get_atf, mt6768_set_atf);
     object_class_property_add_str(oc, "tee", mt6768_get_tee, mt6768_set_tee);
     object_class_property_add_str(oc, "tzar", mt6768_get_tzar, mt6768_set_tzar);
+    object_class_property_add_str(oc, "tee-sidecar",
+                                  mt6768_get_tee_sidecar, mt6768_set_tee_sidecar);
+    object_class_property_add_str(oc, "tee-client",
+                                  mt6768_get_tee_client, mt6768_set_tee_client);
 }
 
 static const TypeInfo mt6768_a05m_machine_info = {

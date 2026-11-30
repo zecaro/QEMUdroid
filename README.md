@@ -14,6 +14,9 @@ Full-system **QEMU 10.0.0 (ARM64)** machine emulation for an **unmodified Samsun
 | `mt6768_pmic.c/.h` | PMIC Wrapper + MT6358 PMIC (bucks/LDOs/AUXADC), SSPM IPI mailboxes, EEM/PTPOD, CPU-DVFS CSRAM |
 | `mt6768_msdc.c/.h` | MSDC0/1 eMMC 5.0 GPD/BD DMA controller |
 | `mt6768_tee.c/.h` | Real EL3 boot of stock ATF `1.6_s` → Samsung TEEGRIS `4.2.0.0` + `tzar.img` (`SMC 0xb2000014`) + ARM CryptoCell DXCC-312 HUK KDF |
+| `mt6768_tee_bridge.c/.h` | Shared-RAM TCG-TEE Sidecar + HVF `SMC`/`HVC` bridge (routes all vendor/TEEGRIS/PSCI SMCs & Group-1 NS SPIs `INTID 294` between native Apple Silicon HVF and real EL3/S-EL1 TEEGRIS) + in-RAM 64-bit EL0 compat32 promotion (`vendor.audio-hal`, `zygote_secondary`, EL0 sleeper/exit stubs) |
+| `mt6768_audio_hal64.h`, `mt6768_zygote32_stub64.h` | Auto-generated 1-page static/PIE ARM64 shims (`tools/gen_audio_hal64.py`, `tools/gen_zygote32_stub64.py`) for Apple Silicon HVF (no AArch32 EL0) |
+| `qemu/target/arm/hvf/hvf.c` | Minimal HVF hooks: `hvf_emulate_mmio_non_isv()` (`DC ZVA`, `LDP/STP`, SIMD/pre-post-index MMIO) + `hvf_arm_register_smc_handler()` / `hvf_arm_register_hvc_handler()` |
 | `mt6768_cmdq.c/.h` | MediaTek Global Command Engine (GCE / CMDQ @ `0x10238000`) 64-bit instruction executor |
 | `mt6768_disp.c/.h` | MediaTek `dispsys` (`OVL0`, `OVL0_2L`, `RDMA0`, `DSI0`, `mm_mutex`) + atomic OVL frame latch + 60 Hz VSYNC + QEMU Cocoa 720×1600 display console |
 | `mt6768_mali.c/.h` | ARM Mali-G52 MC2 (Bifrost v7, `GPU_ID 0x72120000`) GPU control, power management, 4-level LPAE MMU, Job Manager (`JS0..JS2`), and `VMState` |
@@ -36,12 +39,12 @@ Full-system **QEMU 10.0.0 (ARM64)** machine emulation for an **unmodified Samsun
   - [x] Live Samsung One UI 5.1 Lock Screen, Home Launcher, App Drawer, and Settings interactive in QEMU Cocoa window (`-display cocoa,show-cursor=on`)
   - [x] 2-second instant resume via `SNAP=launcher ./tools/boot_m4.sh` (`emmc/a05m_snap.qcow2`)
 - [ ] **M6 — Hybrid HVF Acceleration (`-accel hvf` + SMC TEE Bridge) & GPU Debug APK:**
-  - [ ] Run Android EL1/EL0 natively on Apple Silicon via Hypervisor.framework (`EC_AA64_SMC` trapping to ATF/TEEGRIS bridge) for ~20× faster CPU execution
-  - [ ] Build a dedicated GPU diagnostic APK to rapidly validate remaining Bifrost shader/blending edge cases (e.g., `ImageWallpaper`)
+  - [x] Run all 8 Android EL1/EL0 vCPUs natively on Apple Silicon via Hypervisor.framework (`./tools/boot_hvf.sh`), bridging real ATF `1.6_s` + Samsung TEEGRIS `4.2.0.0` via a shared-RAM TCG-TEE sidecar (~30s cold boot to One UI 5.1 Home Launcher, ~12× faster than TCG, zero ROM files modified)
+  - [ ] Build a dedicated Mali-G52 GLES 3.0 GPU diagnostic APK to rapidly validate remaining Bifrost shader/blending edge cases (e.g., `ImageWallpaper`)
 
 ## Building & Running
 
-1. Extract QEMU 10.0.0 into `qemu/` (overlaying the tracked `qemu/hw/arm/*` files) and build `qemu-system-aarch64`:
+1. Extract QEMU 10.0.0 into `qemu/` (overlaying the tracked `qemu/hw/arm/*` and `qemu/target/arm/hvf/hvf.c` files) and build `qemu-system-aarch64`:
    ```bash
    cd qemu
    ./configure --target-list=aarch64-softmmu --enable-cocoa
@@ -51,11 +54,13 @@ Full-system **QEMU 10.0.0 (ARM64)** machine emulation for an **unmodified Samsun
    ```bash
    python3 tools/build_emmc.py
    ```
-3. Boot with real ATF + TEEGRIS + Cocoa display window:
+3. **Recommended (Apple Silicon Mac — Hybrid HVF, ~30s cold boot):**
+   ```bash
+   ./tools/boot_hvf.sh
+   ```
+4. **Pure TCG mode** (real ATF + TEEGRIS in single process, or 2-second QCOW2 snapshot resume):
    ```bash
    ./tools/boot_m4.sh
-   ```
-   Or resume a saved QCOW2 snapshot in ~2 seconds:
-   ```bash
+   # or resume a saved QCOW2 snapshot in ~2 seconds:
    SNAP=launcher ./tools/boot_m4.sh
    ```

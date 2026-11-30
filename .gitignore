@@ -10,7 +10,7 @@ ref_hakios_qrd7325/
 qemu-*.tar.xz
 tools/ref_*
 
-# Ignore upstream QEMU 10.0.0 tree & build artifacts, track only our MT6768 machine files
+# Ignore upstream QEMU 10.0.0 tree & build artifacts, track only our MT6768 machine + HVF hook files
 qemu/*
 !qemu/hw/
 qemu/hw/*
@@ -20,6 +20,13 @@ qemu/hw/arm/*
 !qemu/hw/arm/mt6768_*.h
 !qemu/hw/arm/Kconfig
 !qemu/hw/arm/meson.build
+!qemu/target/
+qemu/target/*
+!qemu/target/arm/
+qemu/target/arm/*
+!qemu/target/arm/hvf/
+qemu/target/arm/hvf/*
+!qemu/target/arm/hvf/hvf.c
 
 # OS / editor noise
 .DS_Store

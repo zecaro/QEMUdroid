@@ -1,0 +1,29 @@
+# Stock ROMs, unpacked firmware, disk images, logs, and local references
+firmware/
+unpacked/
+emmc/
+logs/
+kernel_src/
+refs/
+ref_hakios_qrd7325/
+.venv/
+qemu-*.tar.xz
+tools/ref_*
+
+# Ignore upstream QEMU 10.0.0 tree & build artifacts, track only our MT6768 machine files
+qemu/*
+!qemu/hw/
+qemu/hw/*
+!qemu/hw/arm/
+qemu/hw/arm/*
+!qemu/hw/arm/mt6768_*.c
+!qemu/hw/arm/mt6768_*.h
+!qemu/hw/arm/Kconfig
+!qemu/hw/arm/meson.build
+
+# OS / editor noise
+.DS_Store
+__pycache__/
+*.pyc
+*.ppm
+*.png

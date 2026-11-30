@@ -1,0 +1,562 @@
+/*
+ * MediaTek MT6768 Display Subsystem (dispsys @ 0x14000000..0x14017000)
+ *
+ * Models:
+ *   - mmsys_config  (0x14000000, SPI 0xf0)
+ *   - disp_mutex0   (0x14001000, SPI 0xdf) & mm_mutex (0x14016000)
+ *   - disp_ovl0     (0x1400b000, SPI 0xe6) — 4-layer hardware overlay composer
+ *   - disp_ovl0_2l  (0x1400c000, SPI 0xf2) — 2-layer secondary overlay
+ *   - disp_rdma0    (0x1400d000, SPI 0xe7) — 60Hz VSYNC IRQ + memory scanout
+ *   - disp_wdma0    (0x1400e000, SPI 0xe8)
+ *   - color/ccorr/aal/gamma/dither/rsz (0x1400f000..0x14015000)
+ *   - dsi0          (0x14014000, SPI 0xee) — DSI video-mode status/IRQ
+ *   - QemuConsole   — 720x1600 RGBA/BGRA/RGB565 scanout to Cocoa / screendump
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/timer.h"
+#include "hw/irq.h"
+#include "exec/address-spaces.h"
+#include "ui/console.h"
+#include "mt6768_soc.h"
+#include "mt6768_disp.h"
+
+#define MT6768_DISPSYS_BASE     0x14000000
+#define MT6768_DISPSYS_SIZE     0x00017000
+
+/* Block offsets within 0x14000000 */
+#define DISP_MMSYS_OFF          0x00000
+#define DISP_MUTEX0_OFF         0x01000
+#define DISP_OVL0_OFF           0x0b000
+#define DISP_OVL0_2L_OFF        0x0c000
+#define DISP_RDMA0_OFF          0x0d000
+#define DISP_WDMA0_OFF          0x0e000
+#define DISP_DSI0_OFF           0x14000
+#define DISP_MM_MUTEX_OFF       0x16000
+
+/* SPIs from boot_dtb_0.dts */
+#define MT6768_IRQ_MUTEX0       0xdf
+#define MT6768_IRQ_OVL0         0xe6
+#define MT6768_IRQ_RDMA0        0xe7
+#define MT6768_IRQ_WDMA0        0xe8
+#define MT6768_IRQ_DSI0         0xee
+#define MT6768_IRQ_OVL0_2L      0xf2
+
+/* OVL0 key register offsets */
+#define OVL_INTEN               0x004
+#define OVL_INTSTA              0x008
+#define OVL_EN                  0x00c
+#define OVL_ROI_SIZE            0x020
+#define OVL_SRC_CON             0x02c
+#define OVL_L_CON(n)            (0x030 + (n) * 0x20)
+#define OVL_L_SRC_SIZE(n)       (0x038 + (n) * 0x20)
+#define OVL_L_OFFSET(n)         (0x03c + (n) * 0x20)
+#define OVL_L_ADDR_OLD(n)       (0x040 + (n) * 0x20)
+#define OVL_L_PITCH(n)          (0x044 + (n) * 0x20)
+#define OVL_L_ADDR(n)           (0xf40 + (n) * 0x20)
+
+/* RDMA0 key register offsets */
+#define RDMA_INT_ENABLE         0x000
+#define RDMA_INT_STATUS         0x004
+#define RDMA_GLOBAL_CON         0x010
+#define RDMA_SIZE_CON_0         0x014
+#define RDMA_SIZE_CON_1         0x018
+#define RDMA_MEM_CON            0x024
+#define RDMA_MEM_SRC_PITCH      0x02c
+#define RDMA_MEM_START_ADDR     0xf00
+
+/* DSI0 key register offsets */
+#define DSI_START               0x000
+#define DSI_STATUS              0x004
+#define DSI_INTEN               0x008
+#define DSI_INTSTA              0x00c
+#define DSI_CON_CTRL            0x010
+#define DSI_MODE_CTRL           0x014
+
+#define VSYNC_PERIOD_NS         16666667LL /* 60 Hz */
+
+typedef struct {
+    uint32_t *regs; /* 0x17000 bytes backing all dispsys pages */
+    QemuConsole *con;
+    QEMUTimer *vsync_timer;
+    qemu_irq irq_mutex0;
+    qemu_irq irq_ovl0;
+    qemu_irq irq_ovl0_2l;
+    qemu_irq irq_rdma0;
+    qemu_irq irq_wdma0;
+    qemu_irq irq_dsi0;
+    uint32_t width;
+    uint32_t height;
+    bool dirty;
+    uint8_t *row_buf;
+} MtkDispState;
+
+static inline uint32_t disp_reg_get(MtkDispState *s, uint32_t off)
+{
+    return s->regs[off >> 2];
+}
+
+static inline void disp_reg_set(MtkDispState *s, uint32_t off, uint32_t val)
+{
+    s->regs[off >> 2] = val;
+}
+
+static void disp_update_irqs(MtkDispState *s)
+{
+    uint32_t ovl_st = disp_reg_get(s, DISP_OVL0_OFF + OVL_INTSTA) &
+                      disp_reg_get(s, DISP_OVL0_OFF + OVL_INTEN);
+    qemu_set_irq(s->irq_ovl0, ovl_st ? 1 : 0);
+
+    uint32_t ovl2_st = disp_reg_get(s, DISP_OVL0_2L_OFF + OVL_INTSTA) &
+                       disp_reg_get(s, DISP_OVL0_2L_OFF + OVL_INTEN);
+    qemu_set_irq(s->irq_ovl0_2l, ovl2_st ? 1 : 0);
+
+    uint32_t rdma_st = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_INT_STATUS) &
+                       disp_reg_get(s, DISP_RDMA0_OFF + RDMA_INT_ENABLE);
+    qemu_set_irq(s->irq_rdma0, rdma_st ? 1 : 0);
+
+    uint32_t dsi_st = (disp_reg_get(s, DISP_DSI0_OFF + DSI_INTSTA) & 0x7fffffffu) &
+                      disp_reg_get(s, DISP_DSI0_OFF + DSI_INTEN);
+    qemu_set_irq(s->irq_dsi0, dsi_st ? 1 : 0);
+
+    uint32_t mtx_st = disp_reg_get(s, DISP_MUTEX0_OFF + 0x004) &
+                      disp_reg_get(s, DISP_MUTEX0_OFF + 0x000);
+    qemu_set_irq(s->irq_mutex0, mtx_st ? 1 : 0);
+}
+
+/* Convert one pixel from MTK OVL format to host PIXMAN_x8r8g8b8 (0x00RRGGBB) */
+static inline uint32_t mtk_decode_pixel(const uint8_t *p, uint32_t fmt,
+                                        bool rgb_swap, uint8_t *out_alpha)
+{
+    uint8_t r = 0, g = 0, b = 0, a = 0xff;
+    switch (fmt) {
+    case 0: { /* RGB565 */
+        uint16_t v = p[0] | ((uint16_t)p[1] << 8);
+        r = ((v >> 11) & 0x1f) << 3;
+        g = ((v >> 5) & 0x3f) << 2;
+        b = (v & 0x1f) << 3;
+        break;
+    }
+    case 1: /* RGB888 */
+        b = p[0]; g = p[1]; r = p[2];
+        break;
+    case 2: /* RGBA8888 / BGRA8888 */
+        if (rgb_swap) {
+            r = p[0]; g = p[1]; b = p[2]; a = p[3];
+        } else {
+            b = p[0]; g = p[1]; r = p[2]; a = p[3];
+        }
+        break;
+    case 3: /* ARGB8888 / ABGR8888 */
+        if (rgb_swap) {
+            a = p[0]; r = p[1]; g = p[2]; b = p[3];
+        } else {
+            a = p[0]; b = p[1]; g = p[2]; r = p[3];
+        }
+        break;
+    default: /* Default 32-bit BGRA */
+        b = p[0]; g = p[1]; r = p[2]; a = p[3];
+        break;
+    }
+    *out_alpha = a;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+}
+
+static void disp_read_mem(uint64_t addr, bool use_m4u, uint8_t *dst, size_t len)
+{
+    if (!use_m4u) {
+        address_space_read(&address_space_memory, addr,
+                           MEMTXATTRS_UNSPECIFIED, dst, len);
+        return;
+    }
+    uint32_t mva = (uint32_t)addr;
+    while (len > 0) {
+        size_t page_rem = 0x1000 - (mva & 0xfff);
+        size_t chunk = MIN(len, page_rem);
+        hwaddr pa = 0;
+        if (mt6768_m4u_translate(mva, &pa)) {
+            address_space_read(&address_space_memory, pa,
+                               MEMTXATTRS_UNSPECIFIED, dst, chunk);
+        } else if (mva >= 0x40000000u) {
+            address_space_read(&address_space_memory, mva,
+                               MEMTXATTRS_UNSPECIFIED, dst, chunk);
+        } else {
+            memset(dst, 0, chunk);
+        }
+        mva += chunk;
+        dst += chunk;
+        len -= chunk;
+    }
+}
+
+static void disp_blit_layer(MtkDispState *s, uint32_t *dst, uint32_t dst_w,
+                            uint32_t dst_h, uint64_t pa, bool use_m4u,
+                            uint32_t src_w, uint32_t src_h, uint32_t pitch,
+                            uint32_t ox, uint32_t oy, uint32_t fmt,
+                            bool rgb_swap, bool alpha_en, uint8_t const_alpha)
+{
+    uint32_t bpp = (fmt == 0) ? 2 : (fmt == 1) ? 3 : 4;
+    if (pitch == 0) {
+        pitch = src_w * bpp;
+    }
+    if (src_w == 0 || src_h == 0 || pitch > 16384 || (!use_m4u && pa < 0x40000000ULL)) {
+        return;
+    }
+    uint32_t copy_w = (ox < dst_w) ? MIN(src_w, dst_w - ox) : 0;
+    uint32_t copy_h = (oy < dst_h) ? MIN(src_h, dst_h - oy) : 0;
+
+    for (uint32_t y = 0; y < copy_h; y++) {
+        disp_read_mem(pa + (uint64_t)y * pitch, use_m4u, s->row_buf,
+                      copy_w * bpp);
+        uint32_t *drow = dst + (oy + y) * dst_w + ox;
+        for (uint32_t x = 0; x < copy_w; x++) {
+            uint8_t a = 0xff;
+            uint32_t pix = mtk_decode_pixel(s->row_buf + x * bpp, fmt,
+                                            rgb_swap, &a);
+            if (!alpha_en) {
+                drow[x] = pix;
+            } else {
+                uint32_t eff_a = ((uint32_t)a * const_alpha) / 255u;
+                if (eff_a >= 255) {
+                    drow[x] = pix;
+                } else if (eff_a > 0) {
+                    uint32_t bg = drow[x];
+                    uint32_t inv = 255 - eff_a;
+                    uint32_t r = ((((pix >> 16) & 0xff) * eff_a) +
+                                  (((bg >> 16) & 0xff) * inv)) / 255;
+                    uint32_t g = ((((pix >> 8) & 0xff) * eff_a) +
+                                  (((bg >> 8) & 0xff) * inv)) / 255;
+                    uint32_t b = (((pix & 0xff) * eff_a) +
+                                  ((bg & 0xff) * inv)) / 255;
+                    drow[x] = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+}
+
+static void disp_composite_frame(MtkDispState *s)
+{
+    DisplaySurface *surface = qemu_console_surface(s->con);
+    if (!surface) {
+        return;
+    }
+    uint32_t dst_w = surface_width(surface);
+    uint32_t dst_h = surface_height(surface);
+    uint32_t *dst = surface_data(surface);
+    bool drew_any = false;
+
+    /* 1. Try OVL0 (4 layers) + OVL0_2L (2 layers) */
+    static uint32_t ovl_log_cnt;
+    static const uint32_t ovl_bases[2] = { DISP_OVL0_OFF, DISP_OVL0_2L_OFF };
+    static const int ovl_layers[2] = { 4, 2 };
+    for (int o = 0; o < 2; o++) {
+        uint32_t base = ovl_bases[o];
+        uint32_t src_con = disp_reg_get(s, base + OVL_SRC_CON);
+        if (!(disp_reg_get(s, base + OVL_EN) & 1) || !(src_con & 0xf)) {
+            continue;
+        }
+        for (int n = 0; n < ovl_layers[o]; n++) {
+            if (!(src_con & (1u << n))) {
+                continue;
+            }
+            uint32_t addr = disp_reg_get(s, base + OVL_L_ADDR(n));
+            if (addr == 0) {
+                addr = disp_reg_get(s, base + OVL_L_ADDR_OLD(n));
+            }
+            if (addr == 0) {
+                continue;
+            }
+            uint32_t lcon = disp_reg_get(s, base + OVL_L_CON(n));
+            uint32_t sz = disp_reg_get(s, base + OVL_L_SRC_SIZE(n));
+            uint32_t off = disp_reg_get(s, base + OVL_L_OFFSET(n));
+            uint32_t pitch = disp_reg_get(s, base + OVL_L_PITCH(n)) & 0xffff;
+            uint32_t lw = sz & 0x1fff;
+            uint32_t lh = (sz >> 16) & 0x1fff;
+            uint32_t lx = off & 0x1fff;
+            uint32_t ly = (off >> 16) & 0x1fff;
+            uint32_t fmt = (lcon >> 12) & 0xf;
+            bool rgb_swap = (lcon >> 24) & 1;
+            bool alpha_en = (lcon >> 8) & 1;
+            uint8_t const_alpha = lcon & 0xff;
+            if (!drew_any) {
+                memset(dst, 0, dst_w * dst_h * 4);
+                drew_any = true;
+            }
+            if (ovl_log_cnt < 20) {
+                ovl_log_cnt++;
+                qemu_log_mask(LOG_UNIMP,
+                              "mtk-disp: OVL%d L%d addr=0x%08x %ux%u@(%u,%u) pitch=%u fmt=%u swap=%d\n",
+                              o, n, addr, lw, lh, lx, ly, pitch, fmt, rgb_swap);
+            }
+            disp_blit_layer(s, dst, dst_w, dst_h, addr, true, lw, lh, pitch,
+                            lx, ly, fmt, rgb_swap, alpha_en,
+                            const_alpha ? const_alpha : 0xff);
+        }
+    }
+
+    /* 2. Try RDMA0 memory mode */
+    if (!drew_any) {
+        uint32_t gcon = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_GLOBAL_CON);
+        uint32_t raddr = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_MEM_START_ADDR);
+        if ((gcon & 0x3) == 0x3 && raddr != 0) {
+            uint32_t rw = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_SIZE_CON_0) & 0x1fff;
+            uint32_t rh = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_SIZE_CON_1) & 0xfffff;
+            uint32_t pitch = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_MEM_SRC_PITCH) & 0xffff;
+            if (rw == 0) rw = dst_w;
+            if (rh == 0) rh = dst_h;
+            disp_blit_layer(s, dst, dst_w, dst_h, raddr, true, rw, rh, pitch,
+                            0, 0, 2, false, false, 0xff);
+            drew_any = true;
+        }
+    }
+
+    /* 3. Fallback: direct LK / mtkfb framebuffer at 0x7c000000 (BGRA8888) */
+    if (!drew_any) {
+        disp_blit_layer(s, dst, dst_w, dst_h, MT6768_FB_BASE, false, dst_w, dst_h,
+                        dst_w * 4, 0, 0, 2, false, false, 0xff);
+    }
+
+    dpy_gfx_update_full(s->con);
+}
+
+static void mtk_disp_vsync_cb(void *opaque)
+{
+    MtkDispState *s = opaque;
+    static uint32_t vsync_cnt;
+    vsync_cnt++;
+    if (vsync_cnt == 60 || vsync_cnt == 600 || vsync_cnt == 1800) {
+        qemu_log_mask(LOG_UNIMP,
+                      "mtk-disp: vsync #%u rdma_en=0x%x ovl0_en=0x%x src_con=0x%x ovl1_en=0x%x src1=0x%x\n",
+                      vsync_cnt,
+                      disp_reg_get(s, DISP_RDMA0_OFF + RDMA_INT_ENABLE),
+                      disp_reg_get(s, DISP_OVL0_OFF + OVL_EN),
+                      disp_reg_get(s, DISP_OVL0_OFF + OVL_SRC_CON),
+                      disp_reg_get(s, DISP_OVL0_2L_OFF + OVL_EN),
+                      disp_reg_get(s, DISP_OVL0_2L_OFF + OVL_SRC_CON));
+    }
+
+    /* Raise RDMA0 VSYNC (frame_start | frame_end | target_line) */
+    if (disp_reg_get(s, DISP_RDMA0_OFF + RDMA_INT_ENABLE)) {
+        uint32_t st = disp_reg_get(s, DISP_RDMA0_OFF + RDMA_INT_STATUS);
+        disp_reg_set(s, DISP_RDMA0_OFF + RDMA_INT_STATUS, st | 0x26);
+    }
+    /* Raise OVL0 frame-done IRQ if enabled */
+    if (disp_reg_get(s, DISP_OVL0_OFF + OVL_INTEN)) {
+        uint32_t st = disp_reg_get(s, DISP_OVL0_OFF + OVL_INTSTA);
+        disp_reg_set(s, DISP_OVL0_OFF + OVL_INTSTA, st | 0x03);
+    }
+    /* Raise DSI0 VM_DONE / FRAME_DONE if enabled */
+    if (disp_reg_get(s, DISP_DSI0_OFF + DSI_INTEN)) {
+        uint32_t st = disp_reg_get(s, DISP_DSI0_OFF + DSI_INTSTA);
+        disp_reg_set(s, DISP_DSI0_OFF + DSI_INTSTA, (st & 0x7fffffffu) | 0x18);
+    }
+
+    disp_update_irqs(s);
+    s->dirty = true;
+
+    timer_mod(s->vsync_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VSYNC_PERIOD_NS);
+}
+
+static uint64_t mtk_disp_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MtkDispState *s = opaque;
+    if (addr >= MT6768_DISPSYS_SIZE) {
+        return 0;
+    }
+
+    uint32_t blk = addr & ~0xfffu;
+    uint32_t reg = addr & 0xfffu;
+
+    if (blk == DISP_OVL0_OFF || blk == DISP_OVL0_2L_OFF) {
+        if (reg == 0x200 || reg == 0x240) { /* FLOW_CTRL_DBG: idle */
+            return 0x1;
+        }
+    } else if (blk == DISP_DSI0_OFF) {
+        if (reg == DSI_STATUS) {
+            return 0; /* Not busy */
+        }
+        if (reg == DSI_INTSTA) {
+            return disp_reg_get(s, addr) & 0x7fffffffu; /* Never BUSY (bit 31) */
+        }
+        if (reg >= 0x160 && reg <= 0x184) { /* DSI_STATE_DBG0..8: idle */
+            return 0x1;
+        }
+    }
+
+    return disp_reg_get(s, addr);
+}
+
+static void mtk_disp_write(void *opaque, hwaddr addr, uint64_t val,
+                           unsigned size)
+{
+    MtkDispState *s = opaque;
+    if (addr >= MT6768_DISPSYS_SIZE) {
+        return;
+    }
+
+    uint32_t v = (uint32_t)val;
+    uint32_t blk = addr & ~0xfffu;
+    uint32_t reg = addr & 0xfffu;
+
+    if (blk == DISP_OVL0_OFF || blk == DISP_OVL0_2L_OFF) {
+        if (reg == OVL_INTSTA) {
+            /* MTK DDP clears INTSTA by writing 0 or ~mask */
+            uint32_t cur = disp_reg_get(s, addr);
+            disp_reg_set(s, addr, v == 0 ? 0 : (cur & v));
+            disp_update_irqs(s);
+            return;
+        }
+        disp_reg_set(s, addr, v);
+        if (reg == OVL_INTEN) {
+            disp_update_irqs(s);
+        }
+        s->dirty = true;
+        return;
+    }
+
+    if (blk == DISP_RDMA0_OFF) {
+        if (reg == RDMA_INT_STATUS) {
+            uint32_t cur = disp_reg_get(s, addr);
+            disp_reg_set(s, addr, v == 0 ? 0 : (cur & v));
+            disp_update_irqs(s);
+            return;
+        }
+        disp_reg_set(s, addr, v);
+        if (reg == RDMA_INT_ENABLE) {
+            disp_update_irqs(s);
+        }
+        s->dirty = true;
+        return;
+    }
+
+    if (blk == DISP_DSI0_OFF) {
+        if (reg == DSI_INTSTA) {
+            uint32_t cur = disp_reg_get(s, addr);
+            disp_reg_set(s, addr, v == 0 ? 0 : (cur & v));
+            disp_update_irqs(s);
+            return;
+        }
+        disp_reg_set(s, addr, v);
+        if (reg == DSI_START && v) {
+            uint32_t st = disp_reg_get(s, DISP_DSI0_OFF + DSI_INTSTA);
+            if (v & 1) {
+                st |= 0x1a; /* CMD_DONE | VM_DONE | FRAME_DONE */
+            }
+            if (v & (1u << 16)) {
+                st |= (1u << 6); /* SLEEPOUT_DONE */
+            }
+            disp_reg_set(s, DISP_DSI0_OFF + DSI_INTSTA, st);
+            disp_update_irqs(s);
+        } else if (reg == DSI_INTEN) {
+            disp_update_irqs(s);
+        }
+        return;
+    }
+
+    if (blk == DISP_MUTEX0_OFF || blk == DISP_MM_MUTEX_OFF) {
+        if (reg == 0x004) { /* INTSTA clear */
+            uint32_t cur = disp_reg_get(s, addr);
+            disp_reg_set(s, addr, v == 0 ? 0 : (cur & v));
+            disp_update_irqs(s);
+            return;
+        }
+        disp_reg_set(s, addr, v);
+        if (reg >= 0x020 && (reg & 0x1f) == 0 && (v & 1)) {
+            /* MUTEX_EN set: trigger immediate frame refresh */
+            s->dirty = true;
+        }
+        return;
+    }
+
+    /* MMSYS_CONFIG clock gate SET/CLR (0x104 SET, 0x108 CLR -> 0x100 CON0) */
+    if (blk == DISP_MMSYS_OFF) {
+        if (reg == 0x104) {
+            disp_reg_set(s, 0x100, disp_reg_get(s, 0x100) | v);
+            return;
+        }
+        if (reg == 0x108) {
+            disp_reg_set(s, 0x100, disp_reg_get(s, 0x100) & ~v);
+            return;
+        }
+        if (reg == 0x114) {
+            disp_reg_set(s, 0x110, disp_reg_get(s, 0x110) | v);
+            return;
+        }
+        if (reg == 0x118) {
+            disp_reg_set(s, 0x110, disp_reg_get(s, 0x110) & ~v);
+            return;
+        }
+    }
+
+    disp_reg_set(s, addr, v);
+}
+
+static const MemoryRegionOps mtk_disp_ops = {
+    .read = mtk_disp_read,
+    .write = mtk_disp_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void mtk_disp_gfx_invalidate(void *opaque)
+{
+    MtkDispState *s = opaque;
+    s->dirty = true;
+}
+
+static void mtk_disp_gfx_update(void *opaque)
+{
+    MtkDispState *s = opaque;
+    if (!s->dirty) {
+        return;
+    }
+    s->dirty = false;
+    disp_composite_frame(s);
+}
+
+static const GraphicHwOps mtk_disp_gfx_ops = {
+    .invalidate = mtk_disp_gfx_invalidate,
+    .gfx_update = mtk_disp_gfx_update,
+};
+
+void mt6768_disp_init(MemoryRegion *sysmem, DeviceState *gic)
+{
+    MtkDispState *s = g_new0(MtkDispState, 1);
+    s->regs = g_malloc0(MT6768_DISPSYS_SIZE);
+    s->row_buf = g_malloc0(16384);
+    s->width = MT6768_DISP_WIDTH;
+    s->height = MT6768_DISP_HEIGHT;
+    s->dirty = true;
+
+    s->irq_mutex0  = qdev_get_gpio_in(gic, MT6768_IRQ_MUTEX0);
+    s->irq_ovl0    = qdev_get_gpio_in(gic, MT6768_IRQ_OVL0);
+    s->irq_ovl0_2l = qdev_get_gpio_in(gic, MT6768_IRQ_OVL0_2L);
+    s->irq_rdma0   = qdev_get_gpio_in(gic, MT6768_IRQ_RDMA0);
+    s->irq_wdma0   = qdev_get_gpio_in(gic, MT6768_IRQ_WDMA0);
+    s->irq_dsi0    = qdev_get_gpio_in(gic, MT6768_IRQ_DSI0);
+
+    /* Default DSI0 video burst mode & RDMA0 720x1600 as LK leaves it */
+    disp_reg_set(s, DISP_DSI0_OFF + DSI_MODE_CTRL, 3); /* BURST_VDO_MODE */
+    disp_reg_set(s, DISP_DSI0_OFF + DSI_CON_CTRL, 2);  /* DSI_EN */
+    disp_reg_set(s, DISP_RDMA0_OFF + RDMA_SIZE_CON_0, s->width);
+    disp_reg_set(s, DISP_RDMA0_OFF + RDMA_SIZE_CON_1, s->height);
+    disp_reg_set(s, DISP_OVL0_OFF + OVL_ROI_SIZE,
+                 (s->height << 16) | s->width);
+
+    MemoryRegion *mr = g_new0(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &mtk_disp_ops, s, "mtk-dispsys",
+                          MT6768_DISPSYS_SIZE);
+    memory_region_add_subregion(sysmem, MT6768_DISPSYS_BASE, mr);
+
+    /* Attach native QEMU graphic console (720x1600, 32-bit xRGB) */
+    s->con = graphic_console_init(NULL, 0, &mtk_disp_gfx_ops, s);
+    qemu_console_resize(s->con, s->width, s->height);
+
+    /* 60 Hz VSYNC timer */
+    s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mtk_disp_vsync_cb, s);
+    timer_mod(s->vsync_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VSYNC_PERIOD_NS);
+}

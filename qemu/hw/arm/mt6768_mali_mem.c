@@ -628,9 +628,6 @@ void mali_mem_decode_pixel_fmt(uint32_t pixel_fmt, const uint8_t *src,
     uint32_t fmt_id     = (pixel_fmt >> 12) & 0xffu;
     bool     is_srgb    = ((pixel_fmt >> 20) & 1u) != 0;
 
-    float    rf[6] = { 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f };
-    uint32_t ru[6] = { 0u,   0u,   0u,   1u,   0u,   1u   };
-
     if (!src) {
         if (out_f) {
             out_f[0] = 0.0f; out_f[1] = 0.0f; out_f[2] = 0.0f; out_f[3] = 1.0f;
@@ -640,6 +637,28 @@ void mali_mem_decode_pixel_fmt(uint32_t pixel_fmt, const uint8_t *src,
         }
         return;
     }
+
+    /* Fast path for the most common Android texture formats (RGBA8/BGRA8/R8 UNORM) */
+    if (!out_u && out_f && !is_srgb && fmt_id == V7_FMT_RGBA8_UNORM) {
+        const float inv255 = 1.0f / 255.0f;
+        if (comp_order == 0u || comp_order == 0x688u) {
+            out_f[0] = (float)src[0] * inv255;
+            out_f[1] = (float)src[1] * inv255;
+            out_f[2] = (float)src[2] * inv255;
+            out_f[3] = (float)src[3] * inv255;
+            return;
+        }
+        if (comp_order == 4u) { /* BGRA */
+            out_f[0] = (float)src[2] * inv255;
+            out_f[1] = (float)src[1] * inv255;
+            out_f[2] = (float)src[0] * inv255;
+            out_f[3] = (float)src[3] * inv255;
+            return;
+        }
+    }
+
+    float    rf[6] = { 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f };
+    uint32_t ru[6] = { 0u,   0u,   0u,   1u,   0u,   1u   };
 
     switch (fmt_id) {
     /* ---- Special / Packed UNORM ---- */
@@ -1741,6 +1760,19 @@ static void rt_load_linear(MtkMaliState *s, unsigned as_nr,
     uint32_t span = x1 - x0 + 1u;
     uint32_t stride = rtd->row_stride ? rtd->row_stride : (fb_w * bpp);
     uint32_t row_bytes = span * bpp;
+
+    /* Zero-copy fast path for identity RGBA8888 (swizzle 0x688 = R,G,B,A) */
+    if (eff_fmt == MALI_CFMT_R8G8B8A8 && rtd->swizzle == 0x688u) {
+        for (uint32_t y = y0; y <= y1; y++) {
+            uint64_t src_va = rtd->wb_base + (uint64_t)y * stride + (uint64_t)x0 * 4u;
+            uint32_t *dst_row = rgba_buf + (size_t)y * fb_w + x0;
+            if (!mt6768_mali_va_read(s, as_nr, src_va, dst_row, row_bytes)) {
+                memset(dst_row, 0, row_bytes);
+            }
+        }
+        return;
+    }
+
     uint8_t *line = g_malloc(row_bytes);
 
     for (uint32_t y = y0; y <= y1; y++) {
@@ -1833,6 +1865,17 @@ static void rt_store_linear(MtkMaliState *s, unsigned as_nr,
         return;
     }
     uint32_t row_bytes = span * bpp;
+
+    /* Zero-copy fast path for identity RGBA8888 (swizzle 0x688 = R,G,B,A) */
+    if (eff_fmt == MALI_CFMT_R8G8B8A8 && rtd->swizzle == 0x688u) {
+        for (uint32_t y = y0; y <= y1; y++) {
+            const uint32_t *src_row = rgba_buf + (size_t)y * fb_w + x0;
+            uint64_t dst_va = rtd->wb_base + (uint64_t)y * stride + (uint64_t)x0 * 4u;
+            mt6768_mali_va_write(s, as_nr, dst_va, src_row, row_bytes);
+        }
+        return;
+    }
+
     uint8_t *line = g_malloc(row_bytes);
 
     for (uint32_t y = y0; y <= y1; y++) {
@@ -2787,6 +2830,73 @@ void mali_mem_sample_tex2d(MaliDrawCtx *ctx, uint32_t tex_idx, uint32_t samp_idx
         int32_t y0 = (int32_t)floorf(py);
         float wx = px - (float)x0;
         float wy = py - (float)y0;
+        float w00 = (1.0f - wx) * (1.0f - wy);
+        float w10 = wx * (1.0f - wy);
+        float w01 = (1.0f - wx) * wy;
+        float w11 = wx * wy;
+
+        /* Fast single-tile bilinear path for RGBA8_UNORM (hits ~88% of all bilinear pixels!) */
+        uint32_t eff_fmt = samp->srgb_override ? (tex->format & ~(1u << 20)) : tex->format;
+        uint32_t fmt_id = (eff_fmt >> 12) & 0xffu;
+        uint32_t comp_order = eff_fmt & 0xfffu;
+        bool is_srgb = ((eff_fmt >> 20) & 1u) != 0;
+        if (!is_srgb && fmt_id == V7_FMT_RGBA8_UNORM &&
+            (comp_order == 0u || comp_order == 0x688u || comp_order == 4u) &&
+            x0 >= 0 && y0 >= 0 &&
+            (uint32_t)(x0 + 1) < mip_w && (uint32_t)(y0 + 1) < mip_h &&
+            ((x0 & 15) != 15) && ((y0 & 15) != 15)) {
+            const uint8_t *p00 = fetch_texel_raw(ctx, tex, surf, mip_w, mip_h,
+                                                 (uint32_t)x0, (uint32_t)y0, mem_gen);
+            if (p00) {
+                const uint8_t *p10, *p01, *p11;
+                if (tex->layout == MALI_TEX_LAYOUT_LINEAR) {
+                    p10 = p00 + 4;
+                    p01 = p00 + 64;
+                    p11 = p00 + 68;
+                } else if (tex->layout == MALI_TEX_LAYOUT_AFBC) {
+                    uint32_t sb_w = (surf->ptr & MALI_AFBC_FLAG_WIDE_BLOCK) ? 32u : 16u;
+                    if (((uint32_t)x0 % sb_w) + 1u < sb_w &&
+                        ((uint32_t)y0 % (sb_w == 32u ? 8u : 16u)) + 1u < (sb_w == 32u ? 8u : 16u)) {
+                        p10 = p00 + 4;
+                        p01 = p00 + sb_w * 4u;
+                        p11 = p01 + 4;
+                    } else {
+                        goto slow_bilinear;
+                    }
+                } else {
+                    /* U-interleaved: same 16x16 tile, p00 is inside te->data */
+                    uint32_t lx = (uint32_t)x0 & 15u;
+                    uint32_t ly = (uint32_t)y0 & 15u;
+                    const uint8_t *tbase = p00 - mali_u_order_index(lx, ly) * 4u;
+                    p10 = tbase + mali_u_order_index(lx + 1u, ly) * 4u;
+                    p01 = tbase + mali_u_order_index(lx, ly + 1u) * 4u;
+                    p11 = tbase + mali_u_order_index(lx + 1u, ly + 1u) * 4u;
+                }
+                const float inv255 = 1.0f / 255.0f;
+                float c0 = ((float)p00[0] * w00 + (float)p10[0] * w10 +
+                            (float)p01[0] * w01 + (float)p11[0] * w11) * inv255;
+                float c1 = ((float)p00[1] * w00 + (float)p10[1] * w10 +
+                            (float)p01[1] * w01 + (float)p11[1] * w11) * inv255;
+                float c2 = ((float)p00[2] * w00 + (float)p10[2] * w10 +
+                            (float)p01[2] * w01 + (float)p11[2] * w11) * inv255;
+                float c3 = ((float)p00[3] * w00 + (float)p10[3] * w10 +
+                            (float)p01[3] * w01 + (float)p11[3] * w11) * inv255;
+                if (comp_order == 4u) {
+                    filtered[0] = c2; filtered[1] = c1; filtered[2] = c0; filtered[3] = c3;
+                } else {
+                    filtered[0] = c0; filtered[1] = c1; filtered[2] = c2; filtered[3] = c3;
+                }
+                if (tex->swizzle == 0x688u) {
+                    out_rgba[0] = filtered[0]; out_rgba[1] = filtered[1];
+                    out_rgba[2] = filtered[2]; out_rgba[3] = filtered[3];
+                    return;
+                }
+                apply_tex_swizzle(filtered, tex->swizzle, out_rgba);
+                return;
+            }
+        }
+
+    slow_bilinear:;
         float c00[4], c10[4], c01[4], c11[4];
 
         fetch_texel_rgba(ctx, tex, samp, surf, mip_w, mip_h, x0,     y0,     mem_gen, c00);
@@ -2794,10 +2904,6 @@ void mali_mem_sample_tex2d(MaliDrawCtx *ctx, uint32_t tex_idx, uint32_t samp_idx
         fetch_texel_rgba(ctx, tex, samp, surf, mip_w, mip_h, x0,     y0 + 1, mem_gen, c01);
         fetch_texel_rgba(ctx, tex, samp, surf, mip_w, mip_h, x0 + 1, y0 + 1, mem_gen, c11);
 
-        float w00 = (1.0f - wx) * (1.0f - wy);
-        float w10 = wx * (1.0f - wy);
-        float w01 = (1.0f - wx) * wy;
-        float w11 = wx * wy;
         for (int i = 0; i < 4; i++) {
             filtered[i] = c00[i] * w00 + c10[i] * w10
                         + c01[i] * w01 + c11[i] * w11;
@@ -2863,6 +2969,13 @@ void mali_mem_fetch_tex2d(MaliDrawCtx *ctx, uint32_t tex_idx,
  * 6. Bifrost v7 Fixed-Function Blend Engine
  * ========================================================================= */
 
+enum {
+    BLEND_FAST_GENERIC = 0,
+    BLEND_FAST_OPAQUE  = 1,
+    BLEND_FAST_PREMUL  = 2, /* src + dst * (1 - src_a) */
+    BLEND_FAST_ALPHA   = 3, /* dst + (src - dst) * src_a */
+};
+
 typedef struct {
     bool     valid;
     uint64_t gen;
@@ -2881,6 +2994,7 @@ typedef struct {
     uint32_t mode;
     bool     alpha_zero_nop;
     bool     alpha_one_store;
+    uint8_t  fast_kind;
 } MaliCachedBlend;
 
 static _Thread_local MaliCachedBlend g_blend_cache[MALI_MAX_RTS];
@@ -2920,6 +3034,21 @@ static const MaliCachedBlend *get_cached_blend(MaliDrawCtx *ctx, uint32_t rt_idx
     e->mode            = w[2] & 0x3u;
     e->alpha_zero_nop  = ((w[2] >> 5) & 1u) != 0;
     e->alpha_one_store = ((w[2] >> 6) & 1u) != 0;
+    e->fast_kind       = BLEND_FAST_GENERIC;
+    if (!e->srgb && !e->alpha_to_one) {
+        if ((!e->enable || e->mode == MALI_BLEND_MODE_OPAQUE) &&
+            (e->color_mask == 0xfu || (!e->enable && e->color_mask == 0u &&
+                                       e->rgb_func == 0u && e->alpha_func == 0u))) {
+            e->fast_kind = BLEND_FAST_OPAQUE;
+        } else if (e->enable && e->mode == MALI_BLEND_MODE_FIXED_FUNCTION &&
+                   e->color_mask == 0xfu) {
+            if (e->rgb_func == 0xd32u && e->alpha_func == 0xd32u) {
+                e->fast_kind = BLEND_FAST_PREMUL;
+            } else if (e->rgb_func == 0x503u && e->alpha_func == 0xd32u) {
+                e->fast_kind = BLEND_FAST_ALPHA;
+            }
+        }
+    }
     return e;
 }
 
@@ -3013,6 +3142,62 @@ void mali_mem_blend_rt(MaliDrawCtx *ctx, uint32_t rt_idx,
         return;
     }
 
+    if (bd->fast_kind == BLEND_FAST_OPAQUE) {
+        *out_rgba8 = (uint32_t)f32_to_u8(src[0])
+                   | ((uint32_t)f32_to_u8(src[1]) << 8)
+                   | ((uint32_t)f32_to_u8(src[2]) << 16)
+                   | ((uint32_t)f32_to_u8(src[3]) << 24);
+        return;
+    }
+    if (bd->fast_kind == BLEND_FAST_PREMUL) {
+        float sa = src[3];
+        if (sa >= 1.0f) {
+            *out_rgba8 = (uint32_t)f32_to_u8(src[0])
+                       | ((uint32_t)f32_to_u8(src[1]) << 8)
+                       | ((uint32_t)f32_to_u8(src[2]) << 16)
+                       | ((uint32_t)f32_to_u8(sa) << 24);
+            return;
+        }
+        if (sa <= 0.0f && bd->alpha_zero_nop) {
+            *out_rgba8 = dst_rgba8;
+            return;
+        }
+        const float inv = (1.0f - sa) * (1.0f / 255.0f);
+        float r = src[0] + (float)(dst_rgba8 & 0xffu) * inv;
+        float g = src[1] + (float)((dst_rgba8 >> 8) & 0xffu) * inv;
+        float b = src[2] + (float)((dst_rgba8 >> 16) & 0xffu) * inv;
+        float a = sa     + (float)((dst_rgba8 >> 24) & 0xffu) * inv;
+        *out_rgba8 = (uint32_t)f32_to_u8(r)
+                   | ((uint32_t)f32_to_u8(g) << 8)
+                   | ((uint32_t)f32_to_u8(b) << 16)
+                   | ((uint32_t)f32_to_u8(a) << 24);
+        return;
+    }
+    if (bd->fast_kind == BLEND_FAST_ALPHA) {
+        float sa = src[3];
+        if (sa <= 0.0f) {
+            *out_rgba8 = dst_rgba8;
+            return;
+        }
+        if (sa >= 1.0f) {
+            *out_rgba8 = (uint32_t)f32_to_u8(src[0])
+                       | ((uint32_t)f32_to_u8(src[1]) << 8)
+                       | ((uint32_t)f32_to_u8(src[2]) << 16)
+                       | 0xff000000u;
+            return;
+        }
+        const float inv = (1.0f - sa) * (1.0f / 255.0f);
+        float r = src[0] * sa + (float)(dst_rgba8 & 0xffu) * inv;
+        float g = src[1] * sa + (float)((dst_rgba8 >> 8) & 0xffu) * inv;
+        float b = src[2] * sa + (float)((dst_rgba8 >> 16) & 0xffu) * inv;
+        float a = sa          + (float)((dst_rgba8 >> 24) & 0xffu) * inv;
+        *out_rgba8 = (uint32_t)f32_to_u8(r)
+                   | ((uint32_t)f32_to_u8(g) << 8)
+                   | ((uint32_t)f32_to_u8(b) << 16)
+                   | ((uint32_t)f32_to_u8(a) << 24);
+        return;
+    }
+
     if (bd->mode == MALI_BLEND_MODE_OFF) {
         *out_rgba8 = dst_rgba8;
         return;
@@ -3034,17 +3219,18 @@ void mali_mem_blend_rt(MaliDrawCtx *ctx, uint32_t rt_idx,
     }
 
     /* Decode destination color (apply sRGB -> linear if Blend.sRGB) */
+    const float inv255 = 1.0f / 255.0f;
     float dst[4];
     if (bd->srgb) {
         dst[0] = srgb_to_linear_lut[(dst_rgba8 >> 0) & 0xffu];
         dst[1] = srgb_to_linear_lut[(dst_rgba8 >> 8) & 0xffu];
         dst[2] = srgb_to_linear_lut[(dst_rgba8 >> 16) & 0xffu];
     } else {
-        dst[0] = (float)((dst_rgba8 >> 0) & 0xffu) / 255.0f;
-        dst[1] = (float)((dst_rgba8 >> 8) & 0xffu) / 255.0f;
-        dst[2] = (float)((dst_rgba8 >> 16) & 0xffu) / 255.0f;
+        dst[0] = (float)((dst_rgba8 >> 0) & 0xffu) * inv255;
+        dst[1] = (float)((dst_rgba8 >> 8) & 0xffu) * inv255;
+        dst[2] = (float)((dst_rgba8 >> 16) & 0xffu) * inv255;
     }
-    dst[3] = (float)((dst_rgba8 >> 24) & 0xffu) / 255.0f;
+    dst[3] = (float)((dst_rgba8 >> 24) & 0xffu) * inv255;
 
     float out[4];
     if (bd->mode == MALI_BLEND_MODE_FIXED_FUNCTION ||
@@ -3083,4 +3269,285 @@ void mali_mem_blend_rt(MaliDrawCtx *ctx, uint32_t rt_idx,
     }
 
     *out_rgba8 = pack_rgba8_masked(out, dst_rgba8, mask, bd->srgb);
+}
+
+/* =========================================================================
+ * 7. Metal Texture Export Cache (decodes mip 0 -> RGBA8888 for Apple Metal)
+ * ========================================================================= */
+
+#define METAL_EXPORT_TEX_CACHE 32
+
+typedef struct {
+    bool      valid;
+    uint64_t  cache_key;
+    uint32_t  width;
+    uint32_t  height;
+    uint64_t  lru;
+    uint32_t *rgba8;
+    size_t    cap_pixels;
+} MaliExportedTexEntry;
+
+static MaliExportedTexEntry g_export_tex_cache[METAL_EXPORT_TEX_CACHE];
+static uint64_t             g_export_tex_lru = 1;
+
+static uint64_t hash_tex_sample(MtkMaliState *s, unsigned as_nr,
+                                uint64_t ptr, uint32_t w, uint32_t h,
+                                uint32_t bpp, int32_t row_stride,
+                                uint32_t layout, uint32_t fmt, uint32_t swz)
+{
+    uint64_t hval = 14695981039346656037ULL;
+    hval = (hval ^ ptr) * 1099511628211ULL;
+    hval = (hval ^ (((uint64_t)w << 32) | h)) * 1099511628211ULL;
+    hval = (hval ^ (((uint64_t)fmt << 16) | (swz << 4) | layout)) * 1099511628211ULL;
+
+    /* Sample 16 scattered 64-bit words across the texture to catch in-place updates */
+    uint64_t total_bytes;
+    if (layout == MALI_TEX_LAYOUT_LINEAR) {
+        uint64_t stride = (row_stride > 0) ? (uint64_t)row_stride : ((uint64_t)w * bpp);
+        total_bytes = stride * h;
+    } else if (layout == MALI_TEX_LAYOUT_TILED) {
+        uint64_t tx = (w + 15u) >> 4;
+        uint64_t ty = (h + 15u) >> 4;
+        total_bytes = tx * ty * 256u * bpp;
+    } else {
+        uint64_t sbx = (w + 15u) >> 4;
+        uint64_t sby = (h + 15u) >> 4;
+        total_bytes = sbx * sby * 16u; /* AFBC header region */
+    }
+    uint64_t read_base = (layout == MALI_TEX_LAYOUT_AFBC) ? (ptr & ~0x3fULL) : ptr;
+    if (total_bytes >= 8u && read_base != 0) {
+        uint64_t span = total_bytes - 8u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            uint64_t off = (span * i) / 15u;
+            uint64_t word = 0;
+            mt6768_mali_va_read(s, as_nr, read_base + off, &word, 8u);
+            hval = (hval ^ word) * 1099511628211ULL;
+        }
+    }
+    return hval;
+}
+
+bool mali_mem_export_tex2d(MaliDrawCtx *ctx, uint32_t tex_idx, uint32_t samp_idx,
+                           MaliMetalTexBinding *out)
+{
+    if (!ctx || !ctx->mali || !ctx->textures_va || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+
+    uint64_t mem_gen = mali_mem_gen_load();
+    const MaliCachedTex *tex = get_cached_tex(ctx, tex_idx, mem_gen);
+    if (!tex || !tex->surfaces_va || tex->bpp == 0 ||
+        tex->width == 0 || tex->height == 0 ||
+        tex->width > 2048u || tex->height > 2048u) {
+        return false;
+    }
+    const MaliCachedSurf *surf = get_cached_surf(ctx, tex->surfaces_va, 0, mem_gen);
+    if (!surf || !surf->ptr) {
+        return false;
+    }
+
+    MaliCachedSamp def_samp;
+    const MaliCachedSamp *samp = NULL;
+    get_cached_samp(ctx, samp_idx, mem_gen, &def_samp, &samp);
+
+    /* Reject border-color clamp with non-zero border (let CPU handle rare border colors) */
+    if ((samp->wrap_s == MALI_WRAP_CLAMP_TO_BORDER ||
+         samp->wrap_t == MALI_WRAP_CLAMP_TO_BORDER ||
+         samp->wrap_s == MALI_WRAP_MIRRORED_CLAMP_TO_BORDER ||
+         samp->wrap_t == MALI_WRAP_MIRRORED_CLAMP_TO_BORDER) &&
+        (samp->border[0] != 0.0f || samp->border[1] != 0.0f ||
+         samp->border[2] != 0.0f || samp->border[3] != 0.0f)) {
+        return false;
+    }
+
+    uint32_t w = tex->width;
+    uint32_t h = tex->height;
+    uint32_t eff_fmt = samp->srgb_override
+                     ? (tex->format & ~(1u << 20))
+                     : tex->format;
+    uint32_t fmt_id = (eff_fmt >> 12) & 0xffu;
+    uint32_t comp_order = eff_fmt & 0xfffu;
+    bool is_srgb = ((eff_fmt >> 20) & 1u) != 0;
+    bool identity_rgba8 = (fmt_id == V7_FMT_RGBA8_UNORM) &&
+                          (comp_order == 0u || comp_order == 0x688u) &&
+                          (tex->swizzle == 0x688u);
+    bool fast_r8 = (fmt_id == V7_FMT_R8_UNORM) && !is_srgb &&
+                   (comp_order == 0u || comp_order == 16u) &&
+                   (tex->swizzle == 0x688u);
+
+    uint64_t ckey = hash_tex_sample(ctx->mali, ctx->as_nr, surf->ptr,
+                                    w, h, tex->bpp, surf->row_stride,
+                                    tex->layout, eff_fmt, tex->swizzle);
+    /* For dynamic glyph atlases / R8 textures, fold mem_gen so newly uploaded
+     * sub-rects in a 2048x1024 atlas are never missed between sample points. */
+    if (fast_r8 || tex->layout == MALI_TEX_LAYOUT_AFBC) {
+        ckey ^= mem_gen * 0x9e3779b97f4a7c15ULL;
+    }
+
+    /* Check decoded CPU cache first */
+    int victim = 0;
+    uint64_t best_lru = UINT64_MAX;
+    MaliExportedTexEntry *hit = NULL;
+    for (int i = 0; i < METAL_EXPORT_TEX_CACHE; i++) {
+        if (g_export_tex_cache[i].valid &&
+            g_export_tex_cache[i].cache_key == ckey &&
+            g_export_tex_cache[i].width == w &&
+            g_export_tex_cache[i].height == h) {
+            hit = &g_export_tex_cache[i];
+            hit->lru = ++g_export_tex_lru;
+            break;
+        }
+        if (!g_export_tex_cache[i].valid) {
+            victim = i;
+            best_lru = 0;
+        } else if (g_export_tex_cache[i].lru < best_lru) {
+            best_lru = g_export_tex_cache[i].lru;
+            victim = i;
+        }
+    }
+
+    if (!hit) {
+        hit = &g_export_tex_cache[victim];
+        size_t npix = (size_t)w * (size_t)h;
+        if (hit->cap_pixels < npix) {
+            g_free(hit->rgba8);
+            hit->rgba8 = g_new(uint32_t, npix);
+            hit->cap_pixels = npix;
+        }
+        uint32_t *dst = hit->rgba8;
+
+        if (tex->layout == MALI_TEX_LAYOUT_LINEAR && identity_rgba8) {
+            uint32_t stride = (surf->row_stride > 0) ? (uint32_t)surf->row_stride : (w * 4u);
+            for (uint32_t y = 0; y < h; y++) {
+                if (!mt6768_mali_va_read(ctx->mali, ctx->as_nr,
+                                         surf->ptr + (uint64_t)y * stride,
+                                         dst + (size_t)y * w, (size_t)w * 4u)) {
+                    memset(dst + (size_t)y * w, 0, (size_t)w * 4u);
+                }
+            }
+        } else if (tex->layout == MALI_TEX_LAYOUT_LINEAR && fast_r8) {
+            uint32_t stride = (surf->row_stride > 0) ? (uint32_t)surf->row_stride : w;
+            uint8_t row_tmp[2048];
+            for (uint32_t y = 0; y < h; y++) {
+                uint32_t *drow = dst + (size_t)y * w;
+                if (!mt6768_mali_va_read(ctx->mali, ctx->as_nr,
+                                         surf->ptr + (uint64_t)y * stride,
+                                         row_tmp, w)) {
+                    for (uint32_t x = 0; x < w; x++) {
+                        drow[x] = 0xff000000u;
+                    }
+                } else {
+                    for (uint32_t x = 0; x < w; x++) {
+                        drow[x] = 0xff000000u | (uint32_t)row_tmp[x];
+                    }
+                }
+            }
+        } else if (tex->layout == MALI_TEX_LAYOUT_TILED && identity_rgba8) {
+            uint32_t tile_row_stride = (surf->row_stride > 0)
+                                     ? (uint32_t)surf->row_stride
+                                     : (((w + 15u) & ~15u) * 16u * 4u);
+            uint32_t tiles_x = (w + 15u) >> 4;
+            uint32_t tiles_y = (h + 15u) >> 4;
+            uint32_t tile_buf[256];
+            for (uint32_t ty = 0; ty < tiles_y; ty++) {
+                uint32_t by = ty << 4;
+                uint32_t th = MIN(16u, h - by);
+                for (uint32_t tx = 0; tx < tiles_x; tx++) {
+                    uint32_t bx = tx << 4;
+                    uint32_t tw = MIN(16u, w - bx);
+                    uint64_t tva = surf->ptr + (uint64_t)ty * tile_row_stride + (uint64_t)tx * 1024u;
+                    if (!mt6768_mali_va_read(ctx->mali, ctx->as_nr, tva, tile_buf, 1024u)) {
+                        memset(tile_buf, 0, sizeof(tile_buf));
+                    }
+                    for (uint32_t ly = 0; ly < th; ly++) {
+                        uint32_t *drow = dst + (size_t)(by + ly) * w + bx;
+                        for (uint32_t lx = 0; lx < tw; lx++) {
+                            drow[lx] = tile_buf[mali_u_order_index(lx, ly)];
+                        }
+                    }
+                }
+            }
+        } else if (tex->layout == MALI_TEX_LAYOUT_AFBC && (identity_rgba8 || fast_r8)) {
+            uint64_t hdr_base = surf->ptr & ~0x3fULL;
+            uint32_t flags    = (uint32_t)(surf->ptr & 0x3fu);
+            bool tiled_hdr    = (flags & MALI_AFBC_FLAG_TILED_HEADER) != 0;
+            bool wide_block   = (flags & MALI_AFBC_FLAG_WIDE_BLOCK) != 0;
+            uint32_t sb_w = wide_block ? 32u : 16u;
+            uint32_t sb_h = wide_block ? 8u  : 16u;
+            uint32_t sb_cols = (w + sb_w - 1u) / sb_w;
+            uint32_t sb_rows = (h + sb_h - 1u) / sb_h;
+            uint32_t hdr_stride = (surf->row_stride > 0)
+                                ? (uint32_t)surf->row_stride
+                                : (tiled_hdr ? (((sb_cols + 7u) >> 3) * 64u * 16u)
+                                             : (sb_cols * 16u));
+            uint8_t sb_raw[1024];
+            for (uint32_t sby = 0; sby < sb_rows; sby++) {
+                uint32_t by = sby * sb_h;
+                uint32_t th = MIN(sb_h, h - by);
+                for (uint32_t sbx = 0; sbx < sb_cols; sbx++) {
+                    uint32_t bx = sbx * sb_w;
+                    uint32_t tw = MIN(sb_w, w - bx);
+                    uint64_t hdr_va = afbc_header_addr(hdr_base, sb_cols, hdr_stride,
+                                                       tiled_hdr, sbx, sby);
+                    afbc_decode_superblock_raw(ctx->mali, ctx->as_nr, hdr_base, hdr_va,
+                                               tex->bpp, wide_block, sb_raw);
+                    if (identity_rgba8) {
+                        for (uint32_t ly = 0; ly < th; ly++) {
+                            memcpy(dst + (size_t)(by + ly) * w + bx,
+                                   sb_raw + (size_t)ly * sb_w * 4u,
+                                   (size_t)tw * 4u);
+                        }
+                    } else {
+                        for (uint32_t ly = 0; ly < th; ly++) {
+                            uint32_t *drow = dst + (size_t)(by + ly) * w + bx;
+                            const uint8_t *srow = sb_raw + (size_t)ly * sb_w;
+                            for (uint32_t lx = 0; lx < tw; lx++) {
+                                drow[lx] = 0xff000000u | (uint32_t)srow[lx];
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            /* General path (AFBC, R8 glyphs, BGRA8, RGB565, custom swizzle, etc.) */
+            for (uint32_t y = 0; y < h; y++) {
+                uint32_t *drow = dst + (size_t)y * w;
+                for (uint32_t x = 0; x < w; x++) {
+                    const uint8_t *raw = fetch_texel_raw(ctx, tex, surf, w, h, x, y, mem_gen);
+                    float dec[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    if (raw) {
+                        mali_mem_decode_pixel_fmt(eff_fmt, raw, dec, NULL);
+                    }
+                    float swz[4];
+                    apply_tex_swizzle(dec, tex->swizzle, swz);
+                    drow[x] = (uint32_t)f32_to_u8(swz[0])
+                            | ((uint32_t)f32_to_u8(swz[1]) << 8)
+                            | ((uint32_t)f32_to_u8(swz[2]) << 16)
+                            | ((uint32_t)f32_to_u8(swz[3]) << 24);
+                }
+            }
+            /* sRGB was already decoded to linear float in mali_mem_decode_pixel_fmt */
+            is_srgb = false;
+        }
+
+        hit->valid = true;
+        hit->cache_key = ckey;
+        hit->width = w;
+        hit->height = h;
+        hit->lru = ++g_export_tex_lru;
+    }
+
+    out->valid = true;
+    out->width = w;
+    out->height = h;
+    out->wrap_s = (uint8_t)samp->wrap_s;
+    out->wrap_t = (uint8_t)samp->wrap_t;
+    out->min_nearest = samp->minify_nearest;
+    out->mag_nearest = samp->magnify_nearest;
+    out->normalized_coords = ctx->samplers_va ? samp->normalized_coords : tex->normalize_coords;
+    out->srgb = (identity_rgba8 && is_srgb);
+    out->cache_key = ckey;
+    out->rgba8 = hit->rgba8;
+    return true;
 }

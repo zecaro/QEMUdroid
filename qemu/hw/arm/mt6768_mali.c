@@ -13,13 +13,19 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qemu/rcu.h"
+#include "qemu/main-loop.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
 #include "exec/address-spaces.h"
+#include "mt6768_soc.h"
 #include "mt6768_mali.h"
 #include "mt6768_mali_gpu.h"
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 /* =========================================================================
  * Live GPU Backend Hot-Reload (/tmp/qemudroid_mali.path -> dlopen dylib)
@@ -314,12 +320,44 @@ struct MtkMaliState {
     MaliAsState as[MALI_NUM_AS];
     MaliJsState js[MALI_NUM_JS];
 
+    /* Serializes GPU job chains while running completely OFF QEMU BQL */
+    pthread_mutex_t gpu_exec_lock;
+
     uint64_t jobs_executed;
     uint64_t frag_jobs;
     uint64_t tiler_jobs;
     uint32_t trace_cnt;
     uint32_t as_trace_cnt;
 };
+
+/* Lock-free per-thread 256-entry direct-mapped Mali MMU TLB */
+#define MALI_TLB_SIZE 256u
+typedef struct {
+    uint64_t gen;
+    uint64_t va_page;
+    uint8_t *host_page;
+    unsigned as_nr;
+} MaliTlbEntry;
+
+static uint64_t g_mali_tlb_gen = 1;
+static _Thread_local MaliTlbEntry tls_mali_tlb[MALI_TLB_SIZE];
+
+static inline void mali_tlb_invalidate(void)
+{
+    __atomic_add_fetch(&g_mali_tlb_gen, 1ULL, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t mali_phys_ldq_le(hwaddr pa)
+{
+    uint8_t *p = mt6768_ram_direct_ptr(pa, 8);
+    if (likely(p != NULL)) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        return le64_to_cpu(v);
+    }
+    return address_space_ldq_le(&address_space_memory, pa,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
 
 static void mali_update_irqs(MtkMaliState *s)
 {
@@ -329,7 +367,7 @@ static void mali_update_irqs(MtkMaliState *s)
 }
 
 /* =========================================================================
- * Mali-G52 4-level AArch64 Stage-1 LPAE MMU page table walker
+ * Mali-G52 4-level AArch64 Stage-1 LPAE MMU page table walker + Direct TLB
  * ========================================================================= */
 static bool mali_mmu_translate(MtkMaliState *s, unsigned as_nr, uint64_t va,
                                hwaddr *out_pa)
@@ -338,8 +376,10 @@ static bool mali_mmu_translate(MtkMaliState *s, unsigned as_nr, uint64_t va,
         return false;
     }
     MaliAsState *as = &s->as[as_nr];
-    uint64_t mode = as->transcfg & 0xf;
-    uint64_t pgd = as->transtab & 0x0000fffffffff000ULL;
+    uint64_t transcfg = __atomic_load_n(&as->transcfg, __ATOMIC_ACQUIRE);
+    uint64_t transtab = __atomic_load_n(&as->transtab, __ATOMIC_ACQUIRE);
+    uint64_t mode = transcfg & 0xf;
+    uint64_t pgd = transtab & 0x0000fffffffff000ULL;
 
     /* Identity mode (ADRMODE_IDENTITY = 2) */
     if (mode == 2) {
@@ -355,9 +395,7 @@ static bool mali_mmu_translate(MtkMaliState *s, unsigned as_nr, uint64_t va,
     for (int level = 0; level < 4; level++) {
         unsigned shift = 39 - level * 9;
         uint64_t idx = (va >> shift) & 0x1ff;
-        uint64_t pte = address_space_ldq_le(&address_space_memory,
-                                            table + idx * 8,
-                                            MEMTXATTRS_UNSPECIFIED, NULL);
+        uint64_t pte = mali_phys_ldq_le(table + idx * 8);
         uint32_t type = pte & 0x3;
         if (type == 0) {
             return false; /* Unmapped */
@@ -383,19 +421,52 @@ static bool mali_mmu_translate(MtkMaliState *s, unsigned as_nr, uint64_t va,
     return false;
 }
 
+static inline uint8_t *mali_tlb_lookup_page(MtkMaliState *s, unsigned as_nr,
+                                            uint64_t va, hwaddr *fallback_pa)
+{
+    uint64_t va_page = va >> 12;
+    uint64_t gen = __atomic_load_n(&g_mali_tlb_gen, __ATOMIC_ACQUIRE);
+    unsigned slot = (unsigned)((va_page ^ ((uint64_t)as_nr * 53u)) & (MALI_TLB_SIZE - 1u));
+    MaliTlbEntry *e = &tls_mali_tlb[slot];
+    if (likely(e->gen == gen && e->va_page == va_page && e->as_nr == as_nr)) {
+        return e->host_page;
+    }
+
+    hwaddr pa = 0;
+    if (!mali_mmu_translate(s, as_nr, va & ~0xfffULL, &pa)) {
+        *fallback_pa = UINT64_MAX;
+        return NULL;
+    }
+    uint8_t *hp = mt6768_ram_direct_ptr(pa, 0x1000);
+    if (likely(hp != NULL)) {
+        e->gen = gen;
+        e->va_page = va_page;
+        e->as_nr = as_nr;
+        e->host_page = hp;
+        return hp;
+    }
+    *fallback_pa = pa | (va & 0xfffULL);
+    return NULL;
+}
+
 bool mt6768_mali_va_read(MtkMaliState *s, unsigned as_nr, uint64_t va,
                          void *buf, size_t len)
 {
     uint8_t *dst = buf;
     while (len > 0) {
-        hwaddr pa;
-        if (!mali_mmu_translate(s, as_nr, va, &pa)) {
-            return false;
+        size_t off = (size_t)(va & 0xfffULL);
+        size_t chunk = MIN(len, 0x1000u - off);
+        hwaddr fallback_pa = 0;
+        uint8_t *hp = mali_tlb_lookup_page(s, as_nr, va, &fallback_pa);
+        if (likely(hp != NULL)) {
+            memcpy(dst, hp + off, chunk);
+        } else {
+            if (fallback_pa == UINT64_MAX) {
+                return false;
+            }
+            address_space_read(&address_space_memory, fallback_pa,
+                               MEMTXATTRS_UNSPECIFIED, dst, chunk);
         }
-        size_t page_rem = 0x1000 - (va & 0xfff);
-        size_t chunk = MIN(len, page_rem);
-        address_space_read(&address_space_memory, pa,
-                           MEMTXATTRS_UNSPECIFIED, dst, chunk);
         va += chunk;
         dst += chunk;
         len -= chunk;
@@ -408,14 +479,19 @@ bool mt6768_mali_va_write(MtkMaliState *s, unsigned as_nr, uint64_t va,
 {
     const uint8_t *src = buf;
     while (len > 0) {
-        hwaddr pa;
-        if (!mali_mmu_translate(s, as_nr, va, &pa)) {
-            return false;
+        size_t off = (size_t)(va & 0xfffULL);
+        size_t chunk = MIN(len, 0x1000u - off);
+        hwaddr fallback_pa = 0;
+        uint8_t *hp = mali_tlb_lookup_page(s, as_nr, va, &fallback_pa);
+        if (likely(hp != NULL)) {
+            memcpy(hp + off, src, chunk);
+        } else {
+            if (fallback_pa == UINT64_MAX) {
+                return false;
+            }
+            address_space_write(&address_space_memory, fallback_pa,
+                                MEMTXATTRS_UNSPECIFIED, src, chunk);
         }
-        size_t page_rem = 0x1000 - (va & 0xfff);
-        size_t chunk = MIN(len, page_rem);
-        address_space_write(&address_space_memory, pa,
-                            MEMTXATTRS_UNSPECIFIED, src, chunk);
         va += chunk;
         src += chunk;
         len -= chunk;
@@ -424,13 +500,11 @@ bool mt6768_mali_va_write(MtkMaliState *s, unsigned as_nr, uint64_t va,
 }
 
 /* =========================================================================
- * Bifrost Job Chain Executor
+ * BQL-Free Bifrost Job Chain Executor (Deterministic, Zero Global BQL Hold!)
  * ========================================================================= */
-static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
+static uint64_t mali_run_job_chain_unlocked(MtkMaliState *s, unsigned js_nr,
+                                            unsigned as_nr, uint64_t jc)
 {
-    MaliJsState *js = &s->js[js_nr];
-    unsigned as_nr = js->config & 0x7;
-    uint64_t jc = js->head;
     int count = 0;
 
     while (jc && count++ < 1024) {
@@ -448,12 +522,13 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
             ? ((uint64_t)hdr[6] | ((uint64_t)hdr[7] << 32))
             : (uint64_t)hdr[5];
 
-        s->jobs_executed++;
+        __atomic_add_fetch(&s->jobs_executed, 1ULL, __ATOMIC_RELAXED);
 
         switch (job_type) {
         case MALI_JOB_NULL:
             break;
         case MALI_JOB_CACHE_FLUSH:
+            mali_tlb_invalidate();
             g_mali_inval_caches();
             g_mali_inval_shaders();
             break;
@@ -475,7 +550,7 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
         }
 
         case MALI_JOB_FRAGMENT:
-            s->frag_jobs++;
+            __atomic_add_fetch(&s->frag_jobs, 1ULL, __ATOMIC_RELAXED);
             g_mali_exec_fragment(s, as_nr, jc);
             mt6768_mali_maybe_reload();
             break;
@@ -484,7 +559,7 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
         case MALI_JOB_VERTEX:
         case MALI_JOB_COMPUTE:
         case MALI_JOB_IDVS:
-            s->tiler_jobs++;
+            __atomic_add_fetch(&s->tiler_jobs, 1ULL, __ATOMIC_RELAXED);
             g_mali_exec_tiler(s, as_nr, job_type, jc);
             break;
 
@@ -505,7 +580,30 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
         jc = next_jc;
     }
 
-    js->tail = jc;
+    return jc;
+}
+
+static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
+{
+    MaliJsState *js = &s->js[js_nr];
+    unsigned as_nr = js->config & 0x7u;
+    uint64_t jc = js->head;
+
+    /* Release global QEMU BQL during heavy Mali rendering so all other 7 vCPUs,
+     * Cocoa display, VSYNC, USB-Net, and eMMC run concurrently at full speed,
+     * while preserving 100% deterministic Mali job/MMU ordering! */
+    bool had_bql = bql_locked();
+    if (had_bql) {
+        bql_unlock();
+    }
+    pthread_mutex_lock(&s->gpu_exec_lock);
+    uint64_t tail_jc = mali_run_job_chain_unlocked(s, js_nr, as_nr, jc);
+    pthread_mutex_unlock(&s->gpu_exec_lock);
+    if (had_bql) {
+        bql_lock();
+    }
+
+    js->tail = tail_jc;
     js->head = 0;
     js->status = 0x01; /* BASE_JD_EVENT_DONE */
     s->job_irq_rawstat |= (1u << js_nr);
@@ -689,6 +787,9 @@ static void mtk_mali_write(void *opaque, hwaddr addr, uint64_t val,
                 qemu_log_mask(LOG_UNIMP, "mali-g52: GPU_COMMAND=0x%x\n", v);
             }
             if (v == 0x01 || v == 0x02) { /* SOFT_RESET / HARD_RESET */
+                mali_tlb_invalidate();
+                g_mali_inval_caches();
+                g_mali_inval_shaders();
                 s->shader_ready = 0;
                 s->tiler_ready = 0;
                 s->l2_ready = 0;
@@ -701,6 +802,8 @@ static void mtk_mali_write(void *opaque, hwaddr addr, uint64_t val,
                 s->gpu_irq_rawstat |= GPU_IRQ_PRFCNT_DONE;
                 mali_update_irqs(s);
             } else if (v == 0x07 || v == 0x08) { /* CLEAN / CLEAN_INV CACHES */
+                mali_tlb_invalidate();
+                g_mali_inval_caches();
                 s->gpu_irq_rawstat |= GPU_IRQ_CLEAN_CACHES_DONE;
                 mali_update_irqs(s);
             }
@@ -873,12 +976,16 @@ static void mtk_mali_write(void *opaque, hwaddr addr, uint64_t val,
             unsigned reg = (addr - MMU_AS_BASE) % MMU_AS_STRIDE;
             MaliAsState *as = &s->as[as_nr];
             switch (reg) {
-            case AS_TRANSTAB_LO:
-                as->transtab = (as->transtab & 0xffffffff00000000ULL) | v;
+            case AS_TRANSTAB_LO: {
+                uint64_t nv = (as->transtab & 0xffffffff00000000ULL) | v;
+                __atomic_store_n(&as->transtab, nv, __ATOMIC_RELEASE);
                 break;
-            case AS_TRANSTAB_HI:
-                as->transtab = (as->transtab & 0xffffffffULL) | ((uint64_t)v << 32);
+            }
+            case AS_TRANSTAB_HI: {
+                uint64_t nv = (as->transtab & 0xffffffffULL) | ((uint64_t)v << 32);
+                __atomic_store_n(&as->transtab, nv, __ATOMIC_RELEASE);
                 break;
+            }
             case AS_MEMATTR_LO:
                 as->memattr = (as->memattr & 0xffffffff00000000ULL) | v;
                 break;
@@ -891,15 +998,20 @@ static void mtk_mali_write(void *opaque, hwaddr addr, uint64_t val,
             case AS_LOCKADDR_HI:
                 as->lockaddr = (as->lockaddr & 0xffffffffULL) | ((uint64_t)v << 32);
                 break;
-            case AS_TRANSCFG_LO:
-                as->transcfg = (as->transcfg & 0xffffffff00000000ULL) | v;
+            case AS_TRANSCFG_LO: {
+                uint64_t nv = (as->transcfg & 0xffffffff00000000ULL) | v;
+                __atomic_store_n(&as->transcfg, nv, __ATOMIC_RELEASE);
                 break;
-            case AS_TRANSCFG_HI:
-                as->transcfg = (as->transcfg & 0xffffffffULL) | ((uint64_t)v << 32);
+            }
+            case AS_TRANSCFG_HI: {
+                uint64_t nv = (as->transcfg & 0xffffffffULL) | ((uint64_t)v << 32);
+                __atomic_store_n(&as->transcfg, nv, __ATOMIC_RELEASE);
                 break;
+            }
             case AS_COMMAND:
-                mali_mem_invalidate_caches();
-                mali_bifrost_invalidate_shaders();
+                mali_tlb_invalidate();
+                g_mali_inval_caches();
+                g_mali_inval_shaders();
                 if (s->as_trace_cnt < 12 && as->transtab != 0) {
                     s->as_trace_cnt++;
                     qemu_log_mask(LOG_UNIMP,
@@ -996,6 +1108,8 @@ void mt6768_mali_init(MemoryRegion *sysmem, DeviceState *gic)
     s->irq_gpu = qdev_get_gpio_in(gic, MT6768_IRQ_MALI_GPU);
     s->irq_mmu = qdev_get_gpio_in(gic, MT6768_IRQ_MALI_MMU);
     s->irq_job = qdev_get_gpio_in(gic, MT6768_IRQ_MALI_JOB);
+
+    pthread_mutex_init(&s->gpu_exec_lock, NULL);
 
     MemoryRegion *mr = g_new0(MemoryRegion, 1);
     memory_region_init_io(mr, NULL, &mtk_mali_ops, s, "mtk-mali-g52",

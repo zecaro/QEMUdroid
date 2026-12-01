@@ -93,9 +93,64 @@ static const BiRegCtrl23 bi_reg_ctrl_lut[32] = {
     [27] = { BI_OP_IDLE,     BI_OP_IDLE,     true  },
 };
 
+enum {
+    BI_FAU_ZERO  = 0,
+    BI_FAU_CONST = 1,
+    BI_FAU_PUSH  = 2,
+    BI_FAU_BLEND = 3,
+    BI_FAU_SLOW  = 4,
+};
+
+enum {
+    BI_FMA_GENERIC = 0,
+    BI_FMA_NOP,
+    BI_FMA_FMA_F32,
+    BI_FMA_FMA_V2F16,
+    BI_FMA_MOV,
+    BI_FMA_F16_TO_F32,
+    BI_FMA_MKVEC_V2I16,
+    BI_FMA_V2F32_TO_V2F16,
+    BI_FMA_CSEL_F32,
+    BI_FMA_CSEL_V2F16,
+    BI_FMA_MKVEC_V4I8,
+    BI_FMA_FADD_F32,
+    BI_FMA_FADD_V2F16,
+    BI_FMA_FCMP_F32,
+    BI_FMA_FCMP_V2F16,
+};
+
+enum {
+    BI_ADD_GENERIC = 0,
+    BI_ADD_NOP,
+    BI_ADD_MOV,
+    BI_ADD_F16_TO_F32,
+    BI_ADD_SWZ_V2I16,
+    BI_ADD_ATEST,
+    BI_ADD_MKVEC_V2I16,
+    BI_ADD_BLEND,
+    BI_ADD_VAR_TEX,
+    BI_ADD_LD_VAR_FLAT_IMM_1,
+    BI_ADD_TEXC,
+    BI_ADD_V2F32_TO_V2F16,
+    BI_ADD_LD_VAR_IMM_1,
+    BI_ADD_MUX_V2I16,
+    BI_ADD_TEXS_2D,
+    BI_ADD_BRANCH,
+    BI_ADD_FMAXMIN_V2F16,
+    BI_ADD_FMAXMIN_F32,
+    BI_ADD_FADD_F32,
+    BI_ADD_FADD_V2F16,
+    BI_ADD_FCMP_F32,
+    BI_ADD_FCMP_V2F16,
+    BI_ADD_LD_VAR_FLAT_IMM_0,
+    BI_ADD_LD_VAR_IMM_0,
+};
+
 typedef struct {
     uint32_t fma_bits;
     uint32_t add_bits;
+    uint32_t fau_const_lo;
+    uint32_t fau_const_hi;
     uint8_t  r0;
     uint8_t  r1;
     uint8_t  r2;
@@ -104,6 +159,9 @@ typedef struct {
     uint8_t  wb_fma_reg;
     uint8_t  wb_add_op;
     uint8_t  wb_add_reg;
+    uint8_t  fma_kind;
+    uint8_t  add_kind;
+    uint8_t  fau_fast_kind;
 } BiDecodedTuple;
 
 typedef struct {
@@ -128,6 +186,7 @@ typedef struct {
     uint32_t        num_clauses;
     int32_t         max_push_u;  /* -1 if no push uniforms referenced */
     int32_t         max_var_idx; /* -1 if no varying loads referenced */
+    uint8_t         max_reg;     /* Highest general reg (<55) touched by shader */
     bool            has_dyn_var; /* true if dynamic-index LD_VAR referenced */
     BiDecodedClause clauses[];
 } BiShaderCacheEntry;
@@ -213,6 +272,11 @@ static inline float u32_to_f32(uint32_t u)
 
 static inline float f16_to_f32(uint16_t h)
 {
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 hf;
+    memcpy(&hf, &h, sizeof(hf));
+    return (float)hf;
+#else
     uint32_t sign = ((uint32_t)(h & 0x8000U)) << 16;
     uint32_t exp  = (h >> 10) & 0x1fU;
     uint32_t mant = h & 0x03ffU;
@@ -241,10 +305,17 @@ static inline float f16_to_f32(uint16_t h)
         out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
     }
     return u32_to_f32(out);
+#endif
 }
 
 static inline uint16_t f32_to_f16(float f)
 {
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 hf = (__fp16)f;
+    uint16_t h;
+    memcpy(&h, &hf, sizeof(h));
+    return h;
+#else
     uint32_t u    = f32_to_u32(f);
     uint16_t sign = (uint16_t)((u >> 16) & 0x8000U);
     int32_t  exp  = (int32_t)((u >> 23) & 0xffU) - 127 + 15;
@@ -286,6 +357,7 @@ static inline uint16_t f32_to_f16(float f)
         return (uint16_t)(sign | 0x7c00U);
     }
     return (uint16_t)(sign | (uint16_t)res);
+#endif
 }
 
 static inline float bi_apply_clamp(float v, unsigned clamp)
@@ -724,12 +796,87 @@ typedef struct {
     uint64_t reg_bits;
 } BiRawTuple;
 
+static uint8_t bi_classify_fma(uint32_t op)
+{
+    if (op == 0x701963U) { return BI_FMA_NOP; }
+    if ((op & 0x600000U) == 0x000000U) { return BI_FMA_FMA_F32; }
+    if ((op & 0x600000U) == 0x400000U) { return BI_FMA_FMA_V2F16; }
+    if ((op & 0x7ffff8U) == 0x701968U) { return BI_FMA_MOV; }
+    if ((op & 0x7ffff0U) == 0x700d10U) { return BI_FMA_F16_TO_F32; }
+    if ((op & 0x7fff00U) == 0x70f000U) { return BI_FMA_MKVEC_V2I16; }
+    if ((op & 0x7ffe00U) == 0x27fc00U || (op & 0x7ffe00U) == 0x27fe00U) {
+        return BI_FMA_GENERIC; /* *IADDC / *ISUBB overlap *FCMP.f32 mask */
+    }
+    if ((op & 0x7fe000U) == 0x6e8000U) { return BI_FMA_V2F32_TO_V2F16; }
+    if ((op & 0x7fc000U) == 0x2e0000U) { return BI_FMA_CSEL_F32; }
+    if ((op & 0x7fc000U) == 0x6e0000U) { return BI_FMA_CSEL_V2F16; }
+    if ((op & 0x7f0000U) == 0x710000U) { return BI_FMA_MKVEC_V4I8; }
+    if ((op & 0x7e0000U) == 0x2c0000U) { return BI_FMA_FADD_F32; }
+    if ((op & 0x7e0000U) == 0x6c0000U) { return BI_FMA_FADD_V2F16; }
+    if ((op & 0x7c0000U) == 0x240000U) { return BI_FMA_FCMP_F32; }
+    if ((op & 0x7c0000U) == 0x640000U) { return BI_FMA_FCMP_V2F16; }
+    return BI_FMA_GENERIC;
+}
+
+static uint8_t bi_classify_add(uint32_t op)
+{
+    if (op == 0x03d964U || op == 0x0d7874U) { return BI_ADD_NOP; }
+    if ((op & 0x0ffff8U) == 0x03d968U) { return BI_ADD_MOV; }
+    if ((op & 0x0ffff0U) == 0x03cd10U) { return BI_ADD_F16_TO_F32; }
+    if ((op & 0x0fffc8U) == 0x03d948U) { return BI_ADD_SWZ_V2I16; }
+    if ((op & 0x0fff00U) == 0x0c8f00U) { return BI_ADD_ATEST; }
+    if ((op & 0x0fff00U) == 0x075300U) { return BI_ADD_MKVEC_V2I16; }
+    if ((op & 0x0ffe00U) == 0x0ca800U) { return BI_ADD_BLEND; }
+    if ((op & 0x0ffd00U) == 0x0ca000U || (op & 0x0ffd00U) == 0x0ca100U) {
+        return BI_ADD_VAR_TEX;
+    }
+    if ((op & 0x0ffcc0U) == 0x0cf8c0U) { return BI_ADD_GENERIC; }
+    if ((op & 0x0ffc00U) == 0x0cf800U) { return BI_ADD_LD_VAR_FLAT_IMM_1; }
+    if ((op & 0x0ffc00U) == 0x0d7000U) { return BI_ADD_TEXC; }
+    if ((op & 0x0fe000U) == 0x076000U) { return BI_ADD_V2F32_TO_V2F16; }
+    if ((op & 0x0fc3e0U) == 0x0cc0a0U || (op & 0x0fc0c0U) == 0x0cc0c0U) {
+        return BI_ADD_GENERIC;
+    }
+    if ((op & 0x0fc000U) == 0x0cc000U) { return BI_ADD_LD_VAR_IMM_1; }
+    if ((op & 0x0fc000U) == 0x070000U) { return BI_ADD_MUX_V2I16; }
+    if ((op & 0x0fc000U) == 0x058000U || (op & 0x0fc000U) == 0x0d8000U) {
+        return BI_ADD_TEXS_2D;
+    }
+    if ((op & 0x0ff000U) == 0x06f000U) { return BI_ADD_GENERIC; /* JUMP/BRANCHZ */ }
+    if ((op & 0x0f8000U) == 0x068000U) { return BI_ADD_BRANCH; }
+    if ((op & 0x0f8000U) == 0x080000U || (op & 0x0f8000U) == 0x090000U) {
+        return BI_ADD_FMAXMIN_V2F16;
+    }
+    if ((op & 0x0f0600U) == 0x000000U || (op & 0x0f0600U) == 0x010000U) {
+        return BI_ADD_FMAXMIN_F32;
+    }
+    if ((op & 0x0f0000U) == 0x020000U) { return BI_ADD_FADD_F32; }
+    if ((op & 0x0f0000U) == 0x0a0000U) { return BI_ADD_FADD_V2F16; }
+    /* Note: 0x03xxxx has many narrow ops (MOV/F16_TO_F32/etc); only classify FCMP.f32 if none overlap */
+    if ((op & 0x0f0000U) == 0x030000U && (op & 0x0fc000U) != 0x03c000U) {
+        return BI_ADD_FCMP_F32;
+    }
+    if ((op & 0x0f0000U) == 0x0b0000U && (op & 0x0fc000U) != 0x0bc000U) {
+        return BI_ADD_FCMP_V2F16;
+    }
+    if ((op & 0x07f8c0U) == 0x0538c0U) { return BI_ADD_GENERIC; }
+    if ((op & 0x07f800U) == 0x053800U) { return BI_ADD_LD_VAR_FLAT_IMM_0; }
+    if ((op & 0x07c3e0U) == 0x0500a0U || (op & 0x07c0c0U) == 0x0500c0U) {
+        return BI_ADD_GENERIC;
+    }
+    if ((op & 0x07c000U) == 0x050000U && (op & 0x080000U) == 0U) {
+        return BI_ADD_LD_VAR_IMM_0;
+    }
+    return BI_ADD_GENERIC;
+}
+
 /* Decode a single Bifrost clause at va. Returns number of 128-bit chunks read (0 on error). */
 static unsigned bi_decode_clause(MtkMaliState *mali, unsigned as_nr,
                                  uint64_t va, uint32_t byte_off,
                                  BiDecodedClause *out,
                                  int32_t *max_push_u,
                                  int32_t *max_var_idx,
+                                 uint8_t *max_reg,
                                  bool *has_dyn_var,
                                  int64_t *max_branch_byte_off)
 {
@@ -1005,12 +1152,42 @@ static unsigned bi_decode_clause(MtkMaliState *mali, unsigned as_nr,
         dt->r1       = bi_get_reg1(cur);
         dt->r2       = cur.reg2;
         dt->fau_idx  = cur.fau_idx;
+        dt->fma_kind = bi_classify_fma(dt->fma_bits);
+        dt->add_kind = bi_classify_add(dt->add_bits);
 
+        /* Pre-decode FAU constant/source kind once at decode time */
         if (cur.fau_idx & 0x80U) {
+            dt->fau_fast_kind = BI_FAU_PUSH;
             int32_t uidx = (int32_t)(cur.fau_idx & 0x7fU);
             if (uidx > *max_push_u) {
                 *max_push_u = uidx;
             }
+        } else if (cur.fau_idx >= 0x20U) {
+            static const uint8_t fmap[8] = { 0, 0, 4, 5, 0, 1, 2, 3 };
+            unsigned cidx = fmap[(cur.fau_idx >> 4) & 7U];
+            if (out->const_mod[cidx] == BI_CONSTMOD_NONE) {
+                uint64_t imm = out->const_raw[cidx] | (uint64_t)(cur.fau_idx & 0xfU);
+                dt->fau_const_lo = (uint32_t)imm;
+                dt->fau_const_hi = (uint32_t)(imm >> 32);
+                dt->fau_fast_kind = BI_FAU_CONST;
+            } else {
+                dt->fau_fast_kind = BI_FAU_SLOW;
+            }
+        } else if (cur.fau_idx <= 3U || cur.fau_idx == 6U) {
+            dt->fau_fast_kind = BI_FAU_ZERO;
+        } else if (cur.fau_idx >= 8U && cur.fau_idx <= 15U) {
+            dt->fau_fast_kind = BI_FAU_BLEND;
+        } else {
+            dt->fau_fast_kind = BI_FAU_SLOW;
+        }
+
+        /* Track highest general-purpose register touched (for fast partial zeroing) */
+        if (dt->r0 < 55U && dt->r0 > *max_reg) { *max_reg = dt->r0; }
+        if (dt->r1 < 55U && dt->r1 > *max_reg) { *max_reg = dt->r1; }
+        if (dt->r2 < 55U && dt->r2 > *max_reg) { *max_reg = dt->r2; }
+        if (out->staging_reg < 55U) {
+            uint8_t sr_hi = (out->staging_reg + 3U < 55U) ? (out->staging_reg + 3U) : 54U;
+            if (sr_hi > *max_reg) { *max_reg = sr_hi; }
         }
 
         /* Track varying indices used by LD_VAR / VAR_TEX (needed when rsd[3] == 0) */
@@ -1038,9 +1215,11 @@ static unsigned bi_decode_clause(MtkMaliState *mali, unsigned as_nr,
         if (wb.slot2 >= BI_OP_WRITE) {
             dt->wb_fma_op  = wb.slot2;
             dt->wb_fma_reg = nxt.reg2;
+            if (nxt.reg2 < 55U && nxt.reg2 > *max_reg) { *max_reg = nxt.reg2; }
         } else if (!elide_slot3 && wb.slot3 >= BI_OP_WRITE && wb.slot3_fma) {
             dt->wb_fma_op  = wb.slot3;
             dt->wb_fma_reg = nxt.reg3;
+            if (nxt.reg3 < 55U && nxt.reg3 > *max_reg) { *max_reg = nxt.reg3; }
         } else {
             dt->wb_fma_op  = BI_OP_IDLE;
             dt->wb_fma_reg = 0;
@@ -1050,6 +1229,7 @@ static unsigned bi_decode_clause(MtkMaliState *mali, unsigned as_nr,
         if (!elide_slot3 && wb.slot3 >= BI_OP_WRITE && !wb.slot3_fma) {
             dt->wb_add_op  = wb.slot3;
             dt->wb_add_reg = nxt.reg3;
+            if (nxt.reg3 < 55U && nxt.reg3 > *max_reg) { *max_reg = nxt.reg3; }
         } else {
             dt->wb_add_op  = BI_OP_IDLE;
             dt->wb_add_reg = 0;
@@ -1151,6 +1331,7 @@ static const BiShaderCacheEntry *bi_get_shader(MtkMaliState *mali,
     uint32_t num_clauses = 0;
     int32_t  max_push_u  = -1;
     int32_t  max_var_idx = -1;
+    uint8_t  max_reg     = 7U; /* cover preload r0..r7 */
     bool     has_dyn_var = false;
     uint32_t byte_off    = 0;
     int64_t  max_branch_off = -1;
@@ -1160,7 +1341,7 @@ static const BiShaderCacheEntry *bi_get_shader(MtkMaliState *mali,
         unsigned chunks = bi_decode_clause(mali, as_nr,
                                            aligned_va + byte_off, byte_off,
                                            cl, &max_push_u, &max_var_idx,
-                                           &has_dyn_var, &max_branch_off);
+                                           &max_reg, &has_dyn_var, &max_branch_off);
         if (chunks == 0) {
             break;
         }
@@ -1190,6 +1371,7 @@ static const BiShaderCacheEntry *bi_get_shader(MtkMaliState *mali,
     e->num_clauses = num_clauses;
     e->max_push_u  = max_push_u;
     e->max_var_idx = max_var_idx;
+    e->max_reg     = max_reg;
     e->has_dyn_var = has_dyn_var;
     memcpy(e->clauses, tmp_clauses,
            (size_t)num_clauses * sizeof(BiDecodedClause));
@@ -1285,7 +1467,8 @@ static inline uint32_t bi_read_fau(const MaliDrawCtx *ctx,
     }
 }
 
-static inline uint32_t bi_read_src(const MaliDrawCtx *ctx,
+static inline uint32_t bi_read_src(
+                                   const MaliDrawCtx *ctx,
                                    const BiDecodedClause *cl,
                                    const BiDecodedTuple *tup,
                                    uint64_t shader_va,
@@ -1300,8 +1483,22 @@ static inline uint32_t bi_read_src(const MaliDrawCtx *ctx,
     case 1: return r[tup->r1];
     case 2: return r[tup->r2];
     case 3: return is_fma ? 0U : fma_cur;
-    case 4: return bi_read_fau(ctx, cl, shader_va, tup->fau_idx, push_u, false);
-    case 5: return bi_read_fau(ctx, cl, shader_va, tup->fau_idx, push_u, true);
+    case 4:
+        switch (tup->fau_fast_kind) {
+        case BI_FAU_CONST: return tup->fau_const_lo;
+        case BI_FAU_PUSH:  return (uint32_t)push_u[tup->fau_idx & 0x7fU];
+        case BI_FAU_ZERO:  return 0U;
+        case BI_FAU_BLEND: return (uint32_t)ctx->blend_descs_raw[tup->fau_idx - 8U];
+        default:           return bi_read_fau(ctx, cl, shader_va, tup->fau_idx, push_u, false);
+        }
+    case 5:
+        switch (tup->fau_fast_kind) {
+        case BI_FAU_CONST: return tup->fau_const_hi;
+        case BI_FAU_PUSH:  return (uint32_t)(push_u[tup->fau_idx & 0x7fU] >> 32);
+        case BI_FAU_ZERO:  return 0U;
+        case BI_FAU_BLEND: return (uint32_t)(ctx->blend_descs_raw[tup->fau_idx - 8U] >> 32);
+        default:           return bi_read_fau(ctx, cl, shader_va, tup->fau_idx, push_u, true);
+        }
     case 6: return t0;
     case 7: return t1;
     default: return 0;
@@ -1523,6 +1720,25 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
 #define FMA_SRC(idx) bi_read_src(ctx, cl, tup, shader_va, r, push_u, t0, t1, 0, (idx), true)
 
+    /* O(1) pre-decoded jump table dispatch (skips 50+ bitmask tests per tuple!) */
+    switch (tup->fma_kind) {
+    case BI_FMA_NOP:            return 0;
+    case BI_FMA_MOV:            return FMA_SRC(s0_idx);
+    case BI_FMA_FMA_F32:        goto op_fma_f32;
+    case BI_FMA_FMA_V2F16:      goto op_fma_v2f16;
+    case BI_FMA_F16_TO_F32:     goto op_fma_f16_to_f32;
+    case BI_FMA_MKVEC_V2I16:    goto op_fma_mkvec_v2i16;
+    case BI_FMA_V2F32_TO_V2F16: goto op_fma_v2f32_to_v2f16;
+    case BI_FMA_CSEL_F32:       goto op_fma_csel_f32;
+    case BI_FMA_CSEL_V2F16:     goto op_fma_csel_v2f16;
+    case BI_FMA_MKVEC_V4I8:     goto op_fma_mkvec_v4i8;
+    case BI_FMA_FADD_F32:       goto op_fma_fadd_f32;
+    case BI_FMA_FADD_V2F16:     goto op_fma_fadd_v2f16;
+    case BI_FMA_FCMP_F32:       goto op_fma_fcmp_f32;
+    case BI_FMA_FCMP_V2F16:     goto op_fma_fcmp_v2f16;
+    default:                    break;
+    }
+
     /* Fast path for most common ops & exact specificity order */
 
     /* *NOP (mask=0x7fffff, exact=0x701963) */
@@ -1533,6 +1749,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
     /* *FMA.f32 (mask=0x600000, exact=0x000000) — check high bits first for speed!
      * Note: no other FMA op has bits[22:21] == 00! */
     if ((op & 0x600000U) == 0x000000U) {
+    op_fma_f32:;
         unsigned widx = (op >> 9) & 7U;
         float a = bi_mod_f32(bi_widen_f32(FMA_SRC(s0_idx), bi_widen3_lut[widx][0]),
                              (op >> 12) & 1U, false);
@@ -1549,6 +1766,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *FMA.v2f16 (mask=0x600000, exact=0x400000) — bits[22:21] == 10 */
     if ((op & 0x600000U) == 0x400000U) {
+    op_fma_v2f16:;
         float a0, a1, b0, b1, c0, c1;
         bi_unpack_v2f16(FMA_SRC(s0_idx), (op >> 9) & 3U, false, false, &a0, &a1);
         bi_unpack_v2f16(FMA_SRC(s1_idx), (op >> 11) & 3U, false, (op >> 17) & 1U, &b0, &b1);
@@ -1593,6 +1811,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *F16_TO_F32 (mask=0x7ffff0, exact=0x700d10) */
     if ((op & 0x7ffff0U) == 0x700d10U) {
+    op_fma_f16_to_f32:;
         uint32_t v = FMA_SRC(s0_idx);
         uint16_t h = ((op >> 3) & 1U) ? (uint16_t)(v >> 16) : (uint16_t)v;
         return f32_to_u32(f16_to_f32(h));
@@ -1669,6 +1888,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *MKVEC.v2i16 (mask=0x7fff00, exact=0x70f000) */
     if ((op & 0x7fff00U) == 0x70f000U) {
+    op_fma_mkvec_v2i16:;
         uint32_t v0 = FMA_SRC(s0_idx);
         uint32_t v1 = FMA_SRC(s1_idx);
         uint16_t h0 = ((op >> 6) & 1U) ? (uint16_t)(v0 >> 16) : (uint16_t)v0;
@@ -1853,6 +2073,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *V2F32_TO_V2F16 (mask=0x7fe000, exact=0x6e8000) */
     if ((op & 0x7fe000U) == 0x6e8000U) {
+    op_fma_v2f32_to_v2f16:;
         bool do_abs = ((op >> 6) & 1U) != 0;
         bool do_neg = ((op >> 7) & 1U) != 0;
         unsigned clamp = (op >> 8) & 3U;
@@ -1883,6 +2104,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *CSEL.f32 / *CSEL.i32 (mask=0x7fc000, exact=0x2e0000) */
     if ((op & 0x7fc000U) == 0x2e0000U) {
+    op_fma_csel_f32:;
         unsigned cm = (op >> 12) & 3U;
         bool cond;
         if (cm == 3) {
@@ -1898,6 +2120,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *CSEL.v2f16 / *CSEL.v2i16 (mask=0x7fc000, exact=0x6e0000) */
     if ((op & 0x7fc000U) == 0x6e0000U) {
+    op_fma_csel_v2f16:;
         unsigned cm = (op >> 12) & 3U;
         uint32_t va = FMA_SRC(s0_idx), vb = FMA_SRC(s1_idx);
         uint32_t vc = FMA_SRC(s2_idx), vd = FMA_SRC(s3_idx);
@@ -1968,6 +2191,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *MKVEC.v4i8 (mask=0x7f0000, exact=0x710000) */
     if ((op & 0x7f0000U) == 0x710000U) {
+    op_fma_mkvec_v4i8:;
         uint8_t b0 = (uint8_t)(FMA_SRC(s0_idx) >> (((op >> 12) & 1U) ? 16 : 0));
         uint8_t b1 = (uint8_t)(FMA_SRC(s1_idx) >> (((op >> 13) & 1U) ? 16 : 0));
         uint8_t b2 = (uint8_t)(FMA_SRC(s2_idx) >> (((op >> 14) & 1U) ? 16 : 0));
@@ -1978,6 +2202,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *FADD.f32 (mask=0x7e0000, exact=0x2c0000) */
     if ((op & 0x7e0000U) == 0x2c0000U) {
+    op_fma_fadd_f32:;
         unsigned widx = (op >> 9) & 7U;
         float a = bi_mod_f32(bi_widen_f32(FMA_SRC(s0_idx), bi_widen3_lut[widx][0]),
                              (op >> 12) & 1U, (op >> 7) & 1U);
@@ -1992,6 +2217,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *FADD.v2f16 (mask=0x7e0000, exact=0x6c0000) */
     if ((op & 0x7e0000U) == 0x6c0000U) {
+    op_fma_fadd_v2f16:;
         bool gt   = (s0_idx > s1_idx);
         bool bit6 = ((op >> 6) & 1U) != 0;
         bool abs0 = gt ? true : bit6;
@@ -2006,6 +2232,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *FCMP.f32 (mask=0x7c0000, exact=0x240000) */
     if ((op & 0x7c0000U) == 0x240000U) {
+    op_fma_fcmp_f32:;
         unsigned widx = (op >> 9) & 7U;
         float a = bi_mod_f32(bi_widen_f32(FMA_SRC(s0_idx), bi_widen3_lut[widx][0]),
                              (op >> 12) & 1U, (op >> 7) & 1U);
@@ -2017,6 +2244,7 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
 
     /* *FCMP.v2f16 (mask=0x7c0000, exact=0x640000) */
     if ((op & 0x7c0000U) == 0x640000U) {
+    op_fma_fcmp_v2f16:;
         bool gt   = (s0_idx > s1_idx);
         bool bit6 = ((op >> 6) & 1U) != 0;
         bool abs0 = gt ? true : bit6;
@@ -2323,6 +2551,34 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
 #define ADD_SRC(idx) bi_read_src(ctx, cl, tup, shader_va, r, push_u, t0, t1, fma_cur, (idx), false)
 
+    /* O(1) pre-decoded jump table dispatch (skips 140+ bitmask tests per tuple!) */
+    switch (tup->add_kind) {
+    case BI_ADD_NOP:              return 0;
+    case BI_ADD_MOV:              return ADD_SRC(s0_idx);
+    case BI_ADD_F16_TO_F32:       goto op_add_f16_to_f32;
+    case BI_ADD_SWZ_V2I16:        goto op_add_swz_v2i16;
+    case BI_ADD_ATEST:            goto op_add_atest;
+    case BI_ADD_MKVEC_V2I16:      goto op_add_mkvec_v2i16;
+    case BI_ADD_BLEND:            goto op_add_blend;
+    case BI_ADD_VAR_TEX:          goto op_add_var_tex;
+    case BI_ADD_LD_VAR_FLAT_IMM_1: goto op_add_ld_var_flat_imm1;
+    case BI_ADD_TEXC:             goto op_add_texc;
+    case BI_ADD_V2F32_TO_V2F16:   goto op_add_v2f32_to_v2f16;
+    case BI_ADD_LD_VAR_IMM_1:     goto op_add_ld_var_imm1;
+    case BI_ADD_MUX_V2I16:        goto op_add_mux_v2i16;
+    case BI_ADD_TEXS_2D:          goto op_add_texs_2d;
+    case BI_ADD_BRANCH:           goto op_add_branch;
+    case BI_ADD_FMAXMIN_V2F16:    goto op_add_fmaxmin_v2f16;
+    case BI_ADD_FMAXMIN_F32:      goto op_add_fmaxmin_f32;
+    case BI_ADD_FADD_F32:         goto op_add_fadd_f32;
+    case BI_ADD_FADD_V2F16:       goto op_add_fadd_v2f16;
+    case BI_ADD_FCMP_F32:         goto op_add_fcmp_f32;
+    case BI_ADD_FCMP_V2F16:       goto op_add_fcmp_v2f16;
+    case BI_ADD_LD_VAR_FLAT_IMM_0: goto op_add_ld_var_flat_imm0;
+    case BI_ADD_LD_VAR_IMM_0:     goto op_add_ld_var_imm0;
+    default:                      break;
+    }
+
     /* +NOP (mask=0x0fffff, exact=0x03d964) / +BARRIER (0x0d7874) */
     if (op == 0x03d964U || op == 0x0d7874U) {
         return 0;
@@ -2423,6 +2679,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +F16_TO_F32 (mask=0x0ffff0, exact=0x03cd10) */
     if ((op & 0x0ffff0U) == 0x03cd10U) {
+    op_add_f16_to_f32:;
         uint32_t v = ADD_SRC(s0_idx);
         uint16_t h = ((op >> 3) & 1U) ? (uint16_t)(v >> 16) : (uint16_t)v;
         return f32_to_u32(f16_to_f32(h));
@@ -2518,6 +2775,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +SWZ.v2i16 (mask=0x0fffc8, exact=0x03d948) */
     if ((op & 0x0fffc8U) == 0x03d948U) {
+    op_add_swz_v2i16:;
         uint16_t lo, hi;
         bi_unpack_v2u16(ADD_SRC(s0_idx), (op >> 4) & 3U, &lo, &hi);
         return (uint32_t)lo | ((uint32_t)hi << 16);
@@ -2725,6 +2983,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +ATEST (mask=0x0fff00, exact=0x0c8f00) */
     if ((op & 0x0fff00U) == 0x0c8f00U) {
+    op_add_atest:;
         uint32_t cov = ADD_SRC(s0_idx);
         unsigned w1  = (op >> 6) & 3U;
         float alpha  = bi_widen_f32(ADD_SRC(s1_idx), (w1 >= 2) ? (uint8_t)(w1 - 1) : 0);
@@ -2771,6 +3030,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +MKVEC.v2i16 (mask=0x0fff00, exact=0x075300) */
     if ((op & 0x0fff00U) == 0x075300U) {
+    op_add_mkvec_v2i16:;
         uint32_t v0 = ADD_SRC(s0_idx);
         uint32_t v1 = ADD_SRC(s1_idx);
         uint16_t h0 = ((op >> 6) & 1U) ? (uint16_t)(v0 >> 16) : (uint16_t)v0;
@@ -2830,6 +3090,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +BLEND (mask=0x0ffe00, exact=0x0ca800) */
     if ((op & 0x0ffe00U) == 0x0ca800U) {
+    op_add_blend:;
         uint32_t cov    = ADD_SRC(s0_idx);
         uint32_t desc_w2 = ADD_SRC(s1_idx);
         uint32_t desc_w3 = ADD_SRC(s2_idx);
@@ -3006,6 +3267,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +VAR_TEX.f32 (0x0ca000) / +VAR_TEX.f16 (0x0ca100) (mask=0x0ffd00) */
     if ((op & 0x0ffd00U) == 0x0ca000U || (op & 0x0ffd00U) == 0x0ca100U) {
+    op_add_var_tex:;
         bool is_f16 = ((op >> 8) & 1U) != 0;
         unsigned var_idx = op & 7U;
         unsigned tex_idx = (op >> 3) & 3U;
@@ -3059,6 +3321,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +LD_VAR_FLAT_IMM.1 (mask=0x0ffc00, exact=0x0cf800) */
     if ((op & 0x0ffc00U) == 0x0cf800U) {
+    op_add_ld_var_flat_imm1:;
         unsigned var_idx = (op >> 3) & 0x1fU;
         unsigned vecsize = (op >> 8) & 3U;
         uint32_t tmp[4];
@@ -3148,6 +3411,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +TEXC (mask=0x0ffc00, exact=0x0d7000) */
     if ((op & 0x0ffc00U) == 0x0d7000U) {
+    op_add_texc:;
         uint32_t raw_s0 = ADD_SRC(s0_idx);
         uint32_t raw_s1 = ADD_SRC(s1_idx);
         uint32_t desc   = ADD_SRC(s2_idx);
@@ -3532,6 +3796,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +V2F32_TO_V2F16 (mask=0x0fe000, exact=0x076000) */
     if ((op & 0x0fe000U) == 0x076000U) {
+    op_add_v2f32_to_v2f16:;
         bool do_abs = ((op >> 6) & 1U) != 0;
         bool do_neg = ((op >> 7) & 1U) != 0;
         unsigned clamp = (op >> 8) & 3U;
@@ -3593,6 +3858,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +LD_VAR_IMM.1 (mask=0x0fc000, exact=0x0cc000) */
     if ((op & 0x0fc000U) == 0x0cc000U) {
+    op_add_ld_var_imm1:;
         unsigned var_idx = (op >> 3) & 0x1fU;
         unsigned vecsize = (op >> 8) & 3U;
         bi_load_var_regs(ctx, r, sr, var_idx, false, vecsize, MALI_REGFMT_AUTO);
@@ -3601,6 +3867,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +MUX.v2i16 (mask=0x0fc000, exact=0x070000) */
     if ((op & 0x0fc000U) == 0x070000U) {
+    op_add_mux_v2i16:;
         uint16_t a0, a1, b0, b1, c0, c1;
         bi_unpack_v2u16(ADD_SRC(s0_idx), ((op >> 13) & 1U) ? 1 : 2, &a0, &a1);
         bi_unpack_v2u16(ADD_SRC(s1_idx), ((op >> 12) & 1U) ? 1 : 2, &b0, &b1);
@@ -3634,6 +3901,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +TEXS_2D.f32 (0x058000) / +TEXS_2D.f16 (0x0d8000) (mask=0x0fc000) */
     if ((op & 0x0fc000U) == 0x058000U || (op & 0x0fc000U) == 0x0d8000U) {
+    op_add_texs_2d:;
         bool is_f16 = ((op >> 19) & 1U) != 0;
         float u = u32_to_f32(ADD_SRC(s0_idx));
         float v = u32_to_f32(ADD_SRC(s1_idx));
@@ -3647,6 +3915,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +BRANCH.{f32,i32,s32,u32,f16,i16,s16,u16} (mask=0x0f8000, exact=0x068000) */
     if ((op & 0x0f8000U) == 0x068000U) {
+    op_add_branch:;
         unsigned gt  = (s0_idx > s1_idx) ? 1U : 0U;
         unsigned idx = ((op >> 12) & 7U) | (((op >> 9) & 7U) << 3);
         const BiBranchEntry *be = &bi_branch_lut[gt][idx];
@@ -3704,6 +3973,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +FMAX.v2f16 (0x080000) / +FMIN.v2f16 (0x090000) (mask=0x0f8000) */
     if ((op & 0x0f8000U) == 0x080000U || (op & 0x0f8000U) == 0x090000U) {
+    op_add_fmaxmin_v2f16:;
         bool is_min = ((op >> 16) & 1U) != 0;
         bool gt     = (s0_idx > s1_idx);
         bool bit6   = ((op >> 6) & 1U) != 0;
@@ -3719,6 +3989,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +FMAX.f32 (0x000000) / +FMIN.f32 (0x010000) (mask=0x0f0600) */
     if ((op & 0x0f0600U) == 0x000000U || (op & 0x0f0600U) == 0x010000U) {
+    op_add_fmaxmin_f32:;
         bool is_min = ((op >> 16) & 1U) != 0;
         float a = bi_mod_f32(u32_to_f32(ADD_SRC(s0_idx)), (op >> 15) & 1U, (op >> 7) & 1U);
         float b = bi_mod_f32(u32_to_f32(ADD_SRC(s1_idx)), (op >> 6) & 1U, (op >> 8) & 1U);
@@ -3749,6 +4020,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +FADD.f32.0 (mask=0x0f0000, exact=0x020000) */
     if ((op & 0x0f0000U) == 0x020000U) {
+    op_add_fadd_f32:;
         unsigned widx = (op >> 9) & 3U;
         float a = bi_mod_f32(bi_widen_f32(ADD_SRC(s0_idx), bi_widen2_lut[widx][0]),
                              (op >> 15) & 1U, (op >> 7) & 1U);
@@ -3763,6 +4035,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +FADD.v2f16 (mask=0x0f0000, exact=0x0a0000) */
     if ((op & 0x0f0000U) == 0x0a0000U) {
+    op_add_fadd_v2f16:;
         float a0, a1, b0, b1;
         bi_unpack_v2f16(ADD_SRC(s0_idx), (op >> 9) & 3U,
                         (op >> 15) & 1U, (op >> 7) & 1U, &a0, &a1);
@@ -3773,6 +4046,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +FCMP.f32 (mask=0x0f0000, exact=0x030000) */
     if ((op & 0x0f0000U) == 0x030000U) {
+    op_add_fcmp_f32:;
         unsigned widx = (op >> 9) & 3U;
         float a = bi_mod_f32(bi_widen_f32(ADD_SRC(s0_idx), bi_widen2_lut[widx][0]),
                              (op >> 11) & 1U, (op >> 13) & 1U);
@@ -3784,6 +4058,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +FCMP.v2f16 (mask=0x0f0000, exact=0x0b0000) */
     if ((op & 0x0f0000U) == 0x0b0000U) {
+    op_add_fcmp_v2f16:;
         float a0, a1, b0, b1;
         bi_unpack_v2f16(ADD_SRC(s0_idx), (op >> 9) & 3U, false, (op >> 13) & 1U, &a0, &a1);
         bi_unpack_v2f16(ADD_SRC(s1_idx), (op >> 11) & 3U, false, false, &b0, &b1);
@@ -3808,6 +4083,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +LD_VAR_FLAT_IMM.0 (mask=0x07f800, exact=0x053800) */
     if ((op & 0x07f800U) == 0x053800U) {
+    op_add_ld_var_flat_imm0:;
         static const uint8_t flat_fmt[4] = {
             MALI_REGFMT_F32, MALI_REGFMT_U32, MALI_REGFMT_F16, MALI_REGFMT_S32
         };
@@ -3856,6 +4132,7 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
 
     /* +LD_VAR_IMM.0 (mask=0x07c000, exact=0x050000) */
     if ((op & 0x07c000U) == 0x050000U) {
+    op_add_ld_var_imm0:;
         unsigned var_idx = (op >> 3) & 0x1fU;
         unsigned vecsize = (op >> 8) & 3U;
         unsigned reg_fmt = ((op >> 19) & 1U) ? MALI_REGFMT_F16 : MALI_REGFMT_F32;
@@ -3904,11 +4181,10 @@ static void bi_exec_msg_preload(MaliDrawCtx *ctx, uint16_t mp,
  * Main Shader VM Entry Point
  * ========================================================================= */
 
-static bool bi_exec_shader_internal(MaliDrawCtx *ctx, uint64_t shader_va,
-                                    bool is_fragment, const uint32_t rsd[16],
-                                    uint32_t *init_regs, unsigned depth)
+static bool bi_exec_shader_entry(MaliDrawCtx *ctx, const BiShaderCacheEntry *sh,
+                                 bool is_fragment, const uint32_t rsd[16],
+                                 uint32_t *init_regs, unsigned depth)
 {
-    const BiShaderCacheEntry *sh = bi_get_shader(ctx->mali, ctx->as_nr, shader_va);
     if (!sh) {
         return false;
     }
@@ -3919,7 +4195,16 @@ static bool bi_exec_shader_internal(MaliDrawCtx *ctx, uint64_t shader_va,
     if (init_regs) {
         memcpy(r, init_regs, sizeof(r));
     } else {
-        memset(r, 0, sizeof(r));
+        /* Only zero general registers actually touched by this shader (+ special regs) */
+        size_t zero_n = (size_t)sh->max_reg + 1u;
+        if (zero_n > 55u) {
+            zero_n = 55u;
+        }
+        for (size_t zi = 0; zi < zero_n; zi++) {
+            r[zi] = 0;
+        }
+        r[55] = 0; r[56] = 0; r[57] = 0; r[58] = 0;
+        r[59] = 0; r[60] = 0; r[61] = 0; r[62] = 0; r[63] = 0;
         if (is_fragment) {
             uint32_t cov = ctx->coverage ? ctx->coverage : 0xffffU;
             r[57] = ctx->prim_id;
@@ -3985,9 +4270,11 @@ static bool bi_exec_shader_internal(MaliDrawCtx *ctx, uint64_t shader_va,
         for (unsigned ti = 0; ti < cl->num_tuples; ti++) {
             const BiDecodedTuple *tup = &cl->tuples[ti];
 
-            uint32_t fma_out = bi_exec_fma(ctx, cl, tup, aligned_va,
+            uint32_t fma_out = (tup->fma_kind == BI_FMA_NOP) ? 0U
+                             : bi_exec_fma(ctx, cl, tup, aligned_va,
                                            r, push_u, t0, t1);
-            uint32_t add_out = bi_exec_add(ctx, cl, tup, aligned_va, rsd,
+            uint32_t add_out = (tup->add_kind == BI_ADD_NOP) ? 0U
+                             : bi_exec_add(ctx, cl, tup, aligned_va, rsd,
                                            r, push_u, t0, t1, fma_out,
                                            depth, &cf);
 
@@ -4025,6 +4312,14 @@ static bool bi_exec_shader_internal(MaliDrawCtx *ctx, uint64_t shader_va,
     }
 
     return true;
+}
+
+static bool bi_exec_shader_internal(MaliDrawCtx *ctx, uint64_t shader_va,
+                                    bool is_fragment, const uint32_t rsd[16],
+                                    uint32_t *init_regs, unsigned depth)
+{
+    const BiShaderCacheEntry *sh = bi_get_shader(ctx->mali, ctx->as_nr, shader_va);
+    return bi_exec_shader_entry(ctx, sh, is_fragment, rsd, init_regs, depth);
 }
 
 uint32_t mali_bifrost_shader_var_count(MtkMaliState *s, unsigned as_nr,
@@ -4071,6 +4366,25 @@ uint32_t mali_bifrost_shader_var_count(MtkMaliState *s, unsigned as_nr,
     return MIN(need, (uint32_t)MALI_MAX_VARYINGS);
 }
 
+const void *mali_bifrost_get_shader_handle(MtkMaliState *s, unsigned as_nr,
+                                           uint64_t shader_va)
+{
+    if (!s || !shader_va) {
+        return NULL;
+    }
+    return bi_get_shader(s, as_nr, shader_va);
+}
+
+bool mali_bifrost_run_shader_handle(MaliDrawCtx *ctx, const void *sh_handle,
+                                    bool is_fragment, const uint32_t rsd[16])
+{
+    if (!ctx || !sh_handle) {
+        return false;
+    }
+    return bi_exec_shader_entry(ctx, (const BiShaderCacheEntry *)sh_handle,
+                                is_fragment, rsd, NULL, 0);
+}
+
 bool mali_bifrost_run_shader(MaliDrawCtx *ctx, uint64_t shader_va,
                              bool is_fragment, const uint32_t rsd[16])
 {
@@ -4079,3 +4393,1696 @@ bool mali_bifrost_run_shader(MaliDrawCtx *ctx, uint64_t shader_va,
     }
     return bi_exec_shader_internal(ctx, shader_va, is_fragment, rsd, NULL, 0);
 }
+
+/* =========================================================================
+ * Bifrost v7 IR -> Apple Metal Shading Language (MSL) Compiler
+ * ========================================================================= */
+
+#ifdef __APPLE__
+
+typedef struct {
+    char  *buf;
+    size_t len;
+    size_t cap;
+    bool   oom;
+} MslBuf;
+
+static void msl_init(MslBuf *m)
+{
+    m->cap = 16384;
+    m->buf = g_malloc(m->cap);
+    m->len = 0;
+    m->oom = (m->buf == NULL);
+    if (m->buf) {
+        m->buf[0] = '\0';
+    }
+}
+
+static void msl_free(MslBuf *m)
+{
+    g_free(m->buf);
+    m->buf = NULL;
+    m->len = 0;
+    m->cap = 0;
+}
+
+static void msl_printf(MslBuf *m, const char *fmt, ...)
+{
+    if (m->oom) {
+        return;
+    }
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(m->buf + m->len, m->cap - m->len, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        va_end(ap2);
+        m->oom = true;
+        return;
+    }
+    if (m->len + (size_t)n + 1 >= m->cap) {
+        size_t ncap = m->cap * 2;
+        while (ncap < m->len + (size_t)n + 1) {
+            ncap *= 2;
+        }
+        char *nb = g_realloc(m->buf, ncap);
+        if (!nb) {
+            va_end(ap2);
+            m->oom = true;
+            return;
+        }
+        m->buf = nb;
+        m->cap = ncap;
+        vsnprintf(m->buf + m->len, m->cap - m->len, fmt, ap2);
+    }
+    va_end(ap2);
+    m->len += (size_t)n;
+}
+
+static bool msl_eval_const_fau(const BiShaderCacheEntry *sh,
+                               const BiDecodedClause *cl,
+                               const BiDecodedTuple *tup,
+                               bool high32, uint32_t *out_val)
+{
+    uint8_t fau_idx = tup->fau_idx;
+    if (tup->fau_fast_kind == BI_FAU_CONST) {
+        *out_val = high32 ? tup->fau_const_hi : tup->fau_const_lo;
+        return true;
+    }
+    if (tup->fau_fast_kind == BI_FAU_ZERO) {
+        *out_val = 0u;
+        return true;
+    }
+    if (fau_idx >= 0x20U && !(fau_idx & 0x80U)) {
+        static const uint8_t map[8] = { 0, 0, 4, 5, 0, 1, 2, 3 };
+        unsigned cidx = map[(fau_idx >> 4) & 7U];
+        uint64_t imm  = cl->const_raw[cidx] | (uint64_t)(fau_idx & 0xfU);
+        uint8_t  mod  = cl->const_mod[cidx];
+        uint64_t clause_va = sh->shader_va + cl->byte_off;
+        if (mod == BI_CONSTMOD_NONE) {
+            *out_val = high32 ? (uint32_t)(imm >> 32) : (uint32_t)imm;
+            return true;
+        }
+        if (mod == BI_CONSTMOD_PC_HI) {
+            if (!high32) {
+                *out_val = (uint32_t)imm;
+                return true;
+            }
+            int32_t offs = ((int32_t)((uint32_t)(imm >> 32) << 4)) >> 4;
+            *out_val = (uint32_t)(clause_va + (int64_t)offs);
+            return true;
+        }
+        if (mod == BI_CONSTMOD_PC_LO) {
+            int64_t offs = ((int64_t)(imm << 4)) >> 4;
+            uint64_t target = (uint64_t)((int64_t)clause_va + offs);
+            *out_val = high32 ? (uint32_t)(target >> 32) : (uint32_t)target;
+            return true;
+        }
+        /* BI_CONSTMOD_PC_LO_HI */
+        uint32_t w = high32 ? (uint32_t)(imm >> 32) : (uint32_t)imm;
+        int32_t offs = ((int32_t)(w << 4)) >> 4;
+        *out_val = (uint32_t)(clause_va + (int64_t)offs);
+        return true;
+    }
+    return false;
+}
+
+static bool msl_fmt_src(const BiShaderCacheEntry *sh,
+                        const BiDecodedClause *cl, const BiDecodedTuple *tup,
+                        unsigned src, bool is_fma, char out[64])
+{
+    switch (src & 7U) {
+    case 0:
+        snprintf(out, 64, "r[%u]", tup->r0);
+        return true;
+    case 1:
+        snprintf(out, 64, "r[%u]", tup->r1);
+        return true;
+    case 2:
+        snprintf(out, 64, "r[%u]", tup->r2);
+        return true;
+    case 3:
+        snprintf(out, 64, "%s", is_fma ? "0u" : "fo");
+        return true;
+    case 4:
+    case 5: {
+        bool hi = ((src & 7U) == 5);
+        uint32_t cval = 0;
+        if (msl_eval_const_fau(sh, cl, tup, hi, &cval)) {
+            snprintf(out, 64, "0x%08xu", cval);
+            return true;
+        }
+        switch (tup->fau_fast_kind) {
+        case BI_FAU_PUSH:
+            snprintf(out, 64, "u.push_u[%u].%c", tup->fau_idx & 0x7fU, hi ? 'y' : 'x');
+            return true;
+        case BI_FAU_BLEND:
+            snprintf(out, 64, "0u");
+            return true;
+        default:
+            if (tup->fau_idx == 1 || tup->fau_idx == 2 || tup->fau_idx == 3) {
+                snprintf(out, 64, "0u");
+                return true;
+            }
+            if (tup->fau_idx == 4) {
+                snprintf(out, 64, "%s", hi ? "0u" : "((u.fb_w & 0xffffu) | ((u.fb_h & 0xffffu) << 16))");
+                return true;
+            }
+            return false;
+        }
+    }
+    case 6:
+        snprintf(out, 64, "t0");
+        return true;
+    case 7:
+        snprintf(out, 64, "t1");
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool msl_register_tex(uint32_t *tex_mask, uint8_t tex_samp[MALI_METAL_MAX_TEX],
+                             uint8_t tex_samp_set[MALI_METAL_MAX_TEX],
+                             unsigned tex_idx, unsigned samp_idx)
+{
+    if (tex_idx >= MALI_METAL_MAX_TEX || samp_idx >= 16u) {
+        return false;
+    }
+    if (tex_samp_set[tex_idx] && tex_samp[tex_idx] != (uint8_t)samp_idx) {
+        return false;
+    }
+    tex_samp_set[tex_idx] = 1u;
+    tex_samp[tex_idx] = (uint8_t)samp_idx;
+    *tex_mask |= (1u << tex_idx);
+    return true;
+}
+
+static bool msl_emit_pack_tex(MslBuf *m, unsigned sr, bool is_f16,
+                              unsigned clamp_mode, unsigned mask,
+                              const char *vec_expr)
+{
+    msl_printf(m, "  { float4 _tx = %s;\n", vec_expr);
+    if (clamp_mode != 0) {
+        msl_printf(m, "    _tx = float4(bi_cl(_tx.x,%uu),bi_cl(_tx.y,%uu),bi_cl(_tx.z,%uu),bi_cl(_tx.w,%uu));\n",
+                   clamp_mode, clamp_mode, clamp_mode, clamp_mode);
+    }
+    if (is_f16) {
+        int idxs[4];
+        int cnt = 0;
+        for (int i = 0; i < 4; i++) {
+            if (mask & (1u << i)) {
+                idxs[cnt++] = i;
+            }
+        }
+        static const char comp[4] = { 'x', 'y', 'z', 'w' };
+        if (cnt > 0 && sr < 64) {
+            if (cnt > 1) {
+                msl_printf(m, "    r[%u] = pk_h2(_tx.%c, _tx.%c);\n", sr, comp[idxs[0]], comp[idxs[1]]);
+            } else {
+                msl_printf(m, "    r[%u] = pk_h2(_tx.%c, 0.0f);\n", sr, comp[idxs[0]]);
+            }
+        }
+        if (cnt > 2 && sr + 1 < 64) {
+            if (cnt > 3) {
+                msl_printf(m, "    r[%u] = pk_h2(_tx.%c, _tx.%c);\n", sr + 1, comp[idxs[2]], comp[idxs[3]]);
+            } else {
+                msl_printf(m, "    r[%u] = pk_h2(_tx.%c, 0.0f);\n", sr + 1, comp[idxs[2]]);
+            }
+        }
+    } else {
+        static const char comp[4] = { 'x', 'y', 'z', 'w' };
+        unsigned reg = sr;
+        for (int i = 0; i < 4; i++) {
+            if ((mask & (1u << i)) && reg < 64) {
+                msl_printf(m, "    r[%u] = as_u(_tx.%c);\n", reg++, comp[i]);
+            }
+        }
+    }
+    msl_printf(m, "  }\n");
+    return true;
+}
+
+static bool msl_emit_load_var(MslBuf *m, unsigned sr, unsigned var_idx,
+                              bool flat, unsigned vecsize, unsigned reg_fmt,
+                              uint32_t var_fmts_packed)
+{
+    if (var_idx >= MALI_METAL_MAX_VARS) {
+        return false;
+    }
+    unsigned eff = reg_fmt;
+    if (eff == MALI_REGFMT_AUTO) {
+        eff = (var_fmts_packed >> (var_idx * 2u)) & 3u;
+    }
+    if (eff == MALI_REGFMT_F16) {
+        if (flat) {
+            msl_printf(m, "  { float4 _v = in.f%u;\n", var_idx);
+        } else {
+            msl_printf(m, "  { float4 _v = in.v%u;\n", var_idx);
+        }
+        if (sr < 64) {
+            msl_printf(m, "    r[%u] = pk_h2(_v.x, _v.y);\n", sr);
+        }
+        if (vecsize >= 2 && sr + 1 < 64) {
+            msl_printf(m, "    r[%u] = pk_h2(_v.z, _v.w);\n", sr + 1);
+        }
+        msl_printf(m, "  }\n");
+    } else if (eff == MALI_REGFMT_S32 || eff == MALI_REGFMT_U32) {
+        unsigned nregs = vecsize + 1u;
+        static const char comp[4] = { 'x', 'y', 'z', 'w' };
+        for (unsigned k = 0; k < nregs && k < 4 && sr + k < 64; k++) {
+            msl_printf(m, "  r[%u] = in.u%u.%c;\n", sr + k, var_idx, comp[k]);
+        }
+    } else {
+        unsigned nregs = vecsize + 1u;
+        static const char comp[4] = { 'x', 'y', 'z', 'w' };
+        if (flat) {
+            for (unsigned k = 0; k < nregs && k < 4 && sr + k < 64; k++) {
+                msl_printf(m, "  r[%u] = as_u(in.f%u.%c);\n", sr + k, var_idx, comp[k]);
+            }
+        } else {
+            for (unsigned k = 0; k < nregs && k < 4 && sr + k < 64; k++) {
+                msl_printf(m, "  r[%u] = as_u(in.v%u.%c);\n", sr + k, var_idx, comp[k]);
+            }
+        }
+    }
+    return true;
+}
+
+static bool msl_emit_fma(MslBuf *m, const BiShaderCacheEntry *sh,
+                         const BiDecodedClause *cl, const BiDecodedTuple *tup)
+{
+    uint32_t op = tup->fma_bits;
+    unsigned s0_idx = op & 7U;
+    unsigned s1_idx = (op >> 3) & 7U;
+    unsigned s2_idx = (op >> 6) & 7U;
+    unsigned s3_idx = (op >> 9) & 7U;
+    char s0[64], s1[64], s2[64], s3[64];
+#define MF_SRC(i, dst) msl_fmt_src(sh, cl, tup, (i), true, (dst))
+
+    if (op == 0x701963U) {
+        msl_printf(m, "  fo = 0u;\n");
+        return true;
+    }
+    /* *FMA.f32 */
+    if ((op & 0x600000U) == 0x000000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2)) return false;
+        unsigned widx = (op >> 9) & 7U;
+        unsigned w0 = bi_widen3_lut[widx][0], w1 = bi_widen3_lut[widx][1];
+        unsigned a0 = (op >> 12) & 1U, a1 = (op >> 19) & 1U, n1 = (op >> 17) & 1U;
+        unsigned a2 = (op >> 20) & 1U, n2 = (op >> 18) & 1U, cm = (op >> 15) & 3U;
+        msl_printf(m, "  { float _r = bi_cl(fma(bi_m(bi_w(%s,%uu),%u,0), bi_m(bi_w(%s,%uu),%u,%u), bi_m(as_f(%s),%u,%u)), %uu); %s fo = as_u(_r); }\n",
+                   s0, w0, a0, s1, w1, a1, n1, s2, a2, n2, cm,
+                   cl->suppress_nan ? "if(isnan(_r)) _r=0.0f;" : "");
+        return true;
+    }
+    /* *FMA.v2f16 */
+    if ((op & 0x600000U) == 0x400000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2)) return false;
+        unsigned sw0 = (op >> 9) & 3U, sw1 = (op >> 11) & 3U, sw2 = (op >> 19) & 3U;
+        unsigned n1 = (op >> 17) & 1U, n2 = (op >> 18) & 1U, cm = (op >> 15) & 3U;
+        msl_printf(m, "  { float2 _a=bi_uh2(%s,%uu,0,0), _b=bi_uh2(%s,%uu,0,%u), _c=bi_uh2(%s,%uu,0,%u); float2 _r=fma(_a,_b,_c); fo=pk_h2(bi_cl(_r.x,%uu),bi_cl(_r.y,%uu)); }\n",
+                   s0, sw0, s1, sw1, n1, s2, sw2, n2, cm, cm);
+        return true;
+    }
+    /* *MOV.i32 */
+    if ((op & 0x7ffff8U) == 0x701968U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        msl_printf(m, "  fo = %s;\n", s0);
+        return true;
+    }
+    /* *QUIET.f32 */
+    if ((op & 0x7ffff8U) == 0x701970U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        msl_printf(m, "  { float _v=as_f(%s); fo=isnan(_v)?0x7fc00000u:as_u(_v); }\n", s0);
+        return true;
+    }
+    /* *F16_TO_F32 */
+    if ((op & 0x7ffff0U) == 0x700d10U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        msl_printf(m, "  fo = as_u(%s(%s));\n", ((op >> 3) & 1U) ? "h1_f" : "h0_f", s0);
+        return true;
+    }
+    /* *S16_TO_S32 / *U16_TO_U32 */
+    if ((op & 0x7fffe8U) == 0x700cc0U || (op & 0x7fffe8U) == 0x700cc8U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        bool is_u = ((op & 8U) != 0);
+        bool hi = ((op >> 4) & 1U) != 0;
+        if (is_u) {
+            msl_printf(m, "  fo = ((%s) >> %u) & 0xffffu;\n", s0, hi ? 16 : 0);
+        } else {
+            msl_printf(m, "  fo = uint(int(short(((%s) >> %u) & 0xffffu)));\n", s0, hi ? 16 : 0);
+        }
+        return true;
+    }
+    /* *FREXPE.f32.log */
+    if ((op & 0x7fffe0U) == 0x701e20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  fo = bi_frexpe(bi_w(%s,%uu), true, false, false);\n", s0, wm);
+        return true;
+    }
+    /* *FREXPM.f32 (.sqrt / .log) */
+    if ((op & 0x7fff20U) == 0x701b20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  fo = as_u(bi_frexpm(bi_m(bi_w(%s,%uu),%u,0), false, %s));\n",
+                   s0, wm, (op>>6)&1U, ((op>>7)&1U) ? "true" : "false");
+        return true;
+    }
+    if ((op & 0x7fff20U) == 0x701a20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  fo = as_u(bi_frexpm(bi_m(bi_w(%s,%uu),%u,%u), true, false));\n",
+                   s0, wm, (op>>6)&1U, (op>>7)&1U);
+        return true;
+    }
+    /* *FREXPE.f32 (default & .sqrt, neg0) */
+    if ((op & 0x7ffea0U) == 0x701c20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  fo = bi_frexpe(bi_w(%s,%uu), false, %s, %s);\n",
+                   s0, wm, ((op>>8)&1U) ? "true" : "false", ((op>>6)&1U) ? "true" : "false");
+        return true;
+    }
+    /* *FADD_LSCALE.f32 */
+    if ((op & 0x7ffc00U) == 0x70f400U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        msl_printf(m, "  { float _r = bi_m(as_f(%s),%u,%u) + bi_frexpm(bi_m(as_f(%s),%u,%u),true,false); %s fo = as_u(_r); }\n",
+                   s0, (op>>6)&1U, (op>>7)&1U, s1, (op>>8)&1U, (op>>9)&1U,
+                   cl->suppress_nan ? "if(isnan(_r)) _r=0.0f;" : "");
+        return true;
+    }
+    /* *QUIET.v2f16 */
+    if ((op & 0x7fffc8U) == 0x701900U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        msl_printf(m, "  { float2 _v=bi_uh2(%s,%uu,0,0); fo=pk_h2(_v.x,_v.y); }\n", s0, (op >> 4) & 3U);
+        return true;
+    }
+    /* *S8_TO_S32 / *U8_TO_U32 */
+    if ((op & 0x7fffc8U) == 0x700b40U || (op & 0x7fffc8U) == 0x700b48U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        unsigned sh = ((op >> 4) & 3U) * 8U;
+        if (op & 8U) {
+            msl_printf(m, "  fo = ((%s) >> %u) & 0xffu;\n", s0, sh);
+        } else {
+            msl_printf(m, "  fo = uint(int(char(((%s) >> %u) & 0xffu)));\n", s0, sh);
+        }
+        return true;
+    }
+    /* *IMUL.i32.0 */
+    if ((op & 0x7fffc0U) == 0x73c0c0U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        msl_printf(m, "  fo = (%s) * (%s);\n", s0, s1);
+        return true;
+    }
+    /* *MKVEC.v2i16 */
+    if ((op & 0x7fff00U) == 0x70f000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        msl_printf(m, "  fo = (((%s) >> %u) & 0xffffu) | ((((%s) >> %u) & 0xffffu) << 16);\n",
+                   s0, ((op >> 6) & 1U) ? 16 : 0, s1, ((op >> 7) & 1U) ? 16 : 0);
+        return true;
+    }
+    /* *FROUND.f32.1 / *FROUND.f32.0 */
+    if ((op & 0x7ffe60U) == 0x707620U || (op & 0x7ff860U) == 0x70c020U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        unsigned rm = ((op & 0x7ffe60U) == 0x707620U) ? 4U : ((op >> 9) & 3U);
+        msl_printf(m, "  fo = as_u(bi_rnd(bi_m(bi_w(%s,%uu),%u,%u), %uu));\n",
+                   s0, wm, (op >> 7) & 1U, (op >> 8) & 1U, rm);
+        return true;
+    }
+    /* *FROUND.v2f16.1 / *FROUND.v2f16.0 */
+    if ((op & 0x7ffe60U) == 0x707600U || (op & 0x7ff860U) == 0x70c000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0)) return false;
+        unsigned rm = ((op & 0x7ffe60U) == 0x707600U) ? 4U : ((op >> 9) & 3U);
+        msl_printf(m, "  { float2 _v=bi_uh2(%s,%uu,%u,%u); fo=pk_h2(bi_rnd(_v.x,%uu),bi_rnd(_v.y,%uu)); }\n",
+                   s0, (op >> 3) & 3U, (op >> 7) & 1U, (op >> 8) & 1U, rm, rm);
+        return true;
+    }
+    /* *IADDC / *ISUBB */
+    if ((op & 0x7ffe00U) == 0x27fc00U || (op & 0x7ffe00U) == 0x27fe00U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2)) return false;
+        char sign = ((op & 0x7ffe00U) == 0x27fc00U) ? '+' : '-';
+        msl_printf(m, "  fo = (%s) %c (%s) %c (%s);\n", s0, sign, s1, sign, s2);
+        return true;
+    }
+    /* *SHADDXL.{i64,s32,u32} */
+    if ((op & 0x7ffe00U) == 0x70e600U || (op & 0x7ff800U) == 0x70e800U ||
+        (op & 0x7ff800U) == 0x70e000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        msl_printf(m, "  fo = (%s) + ((%s) << %u);\n", s0, s1, (op >> 6) & 7U);
+        return true;
+    }
+    /* *VN_ASST1.f16 */
+    if ((op & 0x7ff000U) == 0x6eb000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2)) return false;
+        bool mod_h = ((op >> 9) & 1U) != 0;
+        bool mod_l = ((op >> 10) & 1U) != 0;
+        unsigned neg2 = (op >> 11) & 1U;
+        msl_printf(m, "  { float2 _a=bi_uh2(%s,2u,0,0), _b=bi_uh2(%s,2u,0,0); float _c=bi_m(h0_f(%s),0,%u); float _acc=",
+                   s0, s1, s2, neg2);
+        if (mod_h && !mod_l) {
+            msl_printf(m, "_a.y*_a.y+_b.y*_b.y+_c;");
+        } else if (mod_l && !mod_h) {
+            msl_printf(m, "_a.x*_a.x+_b.x*_b.x+_c;");
+        } else {
+            msl_printf(m, "_a.x*_a.x+_a.y*_a.y+_b.x*_b.x+_b.y*_b.y+_c;");
+        }
+        msl_printf(m, " fo=pk_h2(_acc,_acc); }\n");
+        return true;
+    }
+    /* *ARSHIFT.i32 */
+    if ((op & 0x7ff838U) == 0x335018U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2)) return false;
+        msl_printf(m, "  { int _v=int(%s); uint _sh=((%s)>>%u)&0xffu; fo=(_sh>=32u)?((_v<0)?0xffffffffu:0u):uint(_v>>_sh); }\n",
+                   s0, s2, ((op >> 9) & 3U) * 8U);
+        return true;
+    }
+    /* *V2F32_TO_V2F16 */
+    if ((op & 0x7fe000U) == 0x6e8000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        unsigned ab = (op >> 6) & 1U, ng = (op >> 7) & 1U, cm = (op >> 8) & 3U;
+        msl_printf(m, "  fo = pk_h2(bi_cl(bi_m(as_f(%s),%u,%u),%uu), bi_cl(bi_m(as_f(%s),%u,%u),%uu));\n",
+                   s0, ab, ng, cm, s1, ab, ng, cm);
+        return true;
+    }
+    /* *CSEL.{s32,u32,f32,i32} */
+    if ((op & 0x7fe000U) == 0x2e4000U || (op & 0x7fe000U) == 0x2e6000U ||
+        (op & 0x7fc000U) == 0x2e0000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2) ||
+            !msl_fmt_src(sh, cl, tup, s3_idx, true, s3)) return false;
+        if ((op & 0x7fe000U) == 0x2e4000U) {
+            msl_printf(m, "  fo = (int(%s) %s int(%s)) ? (%s) : (%s);\n",
+                       s0, ((op >> 12) & 1U) ? ">=" : ">", s1, s2, s3);
+        } else if ((op & 0x7fe000U) == 0x2e6000U) {
+            msl_printf(m, "  fo = ((%s) %s (%s)) ? (%s) : (%s);\n",
+                       s0, ((op >> 12) & 1U) ? ">=" : ">", s1, s2, s3);
+        } else {
+            unsigned cm = (op >> 12) & 3U;
+            if (cm == 3) {
+                msl_printf(m, "  fo = ((%s) == (%s)) ? (%s) : (%s);\n", s0, s1, s2, s3);
+            } else {
+                msl_printf(m, "  fo = bi_fc(as_f(%s), as_f(%s), %uu) ? (%s) : (%s);\n",
+                           s0, s1, cm, s2, s3);
+            }
+        }
+        return true;
+    }
+    /* *CSEL.{v2s16,v2u16,v2f16,v2i16} */
+    if ((op & 0x7fe000U) == 0x6e4000U || (op & 0x7fe000U) == 0x6e6000U ||
+        (op & 0x7fc000U) == 0x6e0000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2) ||
+            !msl_fmt_src(sh, cl, tup, s3_idx, true, s3)) return false;
+        msl_printf(m, "  { uint _a=%s, _b=%s, _c=%s, _d=%s; bool _c0, _c1; ", s0, s1, s2, s3);
+        if ((op & 0x7fe000U) == 0x6e4000U) {
+            const char *cmp = ((op >> 12) & 1U) ? ">=" : ">";
+            msl_printf(m, "_c0=(short(_a&0xffffu)%sshort(_b&0xffffu)); _c1=(short(_a>>16)%sshort(_b>>16)); ", cmp, cmp);
+        } else if ((op & 0x7fe000U) == 0x6e6000U) {
+            const char *cmp = ((op >> 12) & 1U) ? ">=" : ">";
+            msl_printf(m, "_c0=((_a&0xffffu)%s(_b&0xffffu)); _c1=((_a>>16)%s(_b>>16)); ", cmp, cmp);
+        } else {
+            unsigned cm = (op >> 12) & 3U;
+            if (cm == 3) {
+                msl_printf(m, "_c0=((_a&0xffffu)==(_b&0xffffu)); _c1=((_a>>16)==(_b>>16)); ");
+            } else {
+                msl_printf(m, "_c0=bi_fc(h0_f(_a),h0_f(_b),%uu); _c1=bi_fc(h1_f(_a),h1_f(_b),%uu); ", cm, cm);
+            }
+        }
+        msl_printf(m, "fo=(_c0?(_c&0xffffu):(_d&0xffffu))|(_c1?(_c&0xffff0000u):(_d&0xffff0000u)); }\n");
+        return true;
+    }
+    /* *LSHIFT/RSHIFT_{AND,OR,XOR}.i32 */
+    if ((op & 0x7fd800U) == 0x325000U || (op & 0x7fd800U) == 0x321000U ||
+        (op & 0x7f3800U) == 0x311000U || (op & 0x7f3800U) == 0x313000U ||
+        (op & 0x7f3800U) == 0x301000U || (op & 0x7f3800U) == 0x303000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2)) return false;
+        bool is_l = ((op & 0x010000U) != 0) || ((op & 0x7fd800U) == 0x325000U);
+        unsigned sh_b = ((op >> 9) & 3U) * 8U;
+        if ((op & 0x7fd800U) == 0x325000U || (op & 0x7fd800U) == 0x321000U) {
+            bool inv = ((op >> 13) & 1U) != 0;
+            msl_printf(m, "  { uint _sh=((%s)>>%u)&0xffu; uint _r=((_sh>=32u)?0u:((%s)%s_sh))^(%s); fo=%s_r; }\n",
+                       s2, sh_b, s0, is_l ? "<<" : ">>", s1, inv ? "~" : "");
+        } else if ((op & 0x7f3800U) == 0x311000U || (op & 0x7f3800U) == 0x301000U) {
+            bool not1 = ((op >> 14) & 1U) != 0;
+            bool notr = !(((op >> 15) & 1U) != 0);
+            msl_printf(m, "  { uint _sh=((%s)>>%u)&0xffu; uint _r=((_sh>=32u)?0u:((%s)%s_sh))&(%s(%s)); fo=%s_r; }\n",
+                       s2, sh_b, s0, is_l ? "<<" : ">>", not1 ? "~" : "", s1, notr ? "~" : "");
+        } else {
+            bool not1 = !(((op >> 14) & 1U) != 0);
+            bool notr = ((op >> 15) & 1U) != 0;
+            msl_printf(m, "  { uint _sh=((%s)>>%u)&0xffu; uint _r=((_sh>=32u)?0u:((%s)%s_sh))|(%s(%s)); fo=%s_r; }\n",
+                       s2, sh_b, s0, is_l ? "<<" : ">>", not1 ? "~" : "", s1, notr ? "~" : "");
+        }
+        return true;
+    }
+    /* *MKVEC.v4i8 */
+    if ((op & 0x7f0000U) == 0x710000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2) ||
+            !msl_fmt_src(sh, cl, tup, s3_idx, true, s3)) return false;
+        msl_printf(m, "  fo = (((%s)>>%u)&0xffu)|((((%s)>>%u)&0xffu)<<8)|((((%s)>>%u)&0xffu)<<16)|((((%s)>>%u)&0xffu)<<24);\n",
+                   s0, ((op>>12)&1U)?16:0, s1, ((op>>13)&1U)?16:0,
+                   s2, ((op>>14)&1U)?16:0, s3, ((op>>15)&1U)?16:0);
+        return true;
+    }
+    /* *FADD.f32 */
+    if ((op & 0x7e0000U) == 0x2c0000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        unsigned widx = (op >> 9) & 7U;
+        unsigned w0 = bi_widen3_lut[widx][0], w1 = bi_widen3_lut[widx][1];
+        msl_printf(m, "  { float _r=bi_cl(bi_m(bi_w(%s,%uu),%u,%u)+bi_m(bi_w(%s,%uu),%u,%u),%uu); %s fo=as_u(_r); }\n",
+                   s0, w0, (op>>12)&1U, (op>>7)&1U, s1, w1, (op>>6)&1U, (op>>8)&1U,
+                   (op>>15)&3U, cl->suppress_nan ? "if(isnan(_r)) _r=0.0f;" : "");
+        return true;
+    }
+    /* *FADD.v2f16 */
+    if ((op & 0x7e0000U) == 0x6c0000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        bool gt = (s0_idx > s1_idx), b6 = ((op >> 6) & 1U) != 0;
+        unsigned a0 = gt ? 1 : (b6 ? 1 : 0), a1 = gt ? (b6 ? 1 : 0) : 0;
+        unsigned cm = (op >> 15) & 3U;
+        msl_printf(m, "  { float2 _r=bi_uh2(%s,%uu,%u,%u)+bi_uh2(%s,%uu,%u,%u); fo=pk_h2(bi_cl(_r.x,%uu),bi_cl(_r.y,%uu)); }\n",
+                   s0, (op>>9)&3U, a0, (op>>7)&1U, s1, (op>>11)&3U, a1, (op>>8)&1U, cm, cm);
+        return true;
+    }
+    /* *FCMP.f32 */
+    if ((op & 0x7c0000U) == 0x240000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        unsigned widx = (op >> 9) & 7U;
+        unsigned w0 = bi_widen3_lut[widx][0], w1 = bi_widen3_lut[widx][1];
+        msl_printf(m, "  fo = bi_cr32(bi_fc(bi_m(bi_w(%s,%uu),%u,%u), bi_m(bi_w(%s,%uu),%u,%u), %uu), %uu);\n",
+                   s0, w0, (op>>12)&1U, (op>>7)&1U, s1, w1, (op>>6)&1U, (op>>8)&1U,
+                   (op>>13)&7U, (op>>16)&3U);
+        return true;
+    }
+    /* *FCMP.v2f16 */
+    if ((op & 0x7c0000U) == 0x640000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1)) return false;
+        bool gt = (s0_idx > s1_idx), b6 = ((op >> 6) & 1U) != 0;
+        unsigned a0 = gt ? 1 : (b6 ? 1 : 0), a1 = gt ? (b6 ? 1 : 0) : 0;
+        unsigned cf = (op >> 13) & 7U, rt = (op >> 16) & 3U;
+        msl_printf(m, "  { float2 _a=bi_uh2(%s,%uu,%u,%u), _b=bi_uh2(%s,%uu,%u,%u); fo=bi_cr16(bi_fc(_a.x,_b.x,%uu),%uu)|(bi_cr16(bi_fc(_a.y,_b.y,%uu),%uu)<<16); }\n",
+                   s0, (op>>9)&3U, a0, (op>>7)&1U, s1, (op>>11)&3U, a1, (op>>8)&1U,
+                   cf, rt, cf, rt);
+        return true;
+    }
+    /* *FMA_RSCALE.f32 */
+    if ((op & 0x7c0000U) == 0x280000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2) ||
+            !msl_fmt_src(sh, cl, tup, s3_idx, true, s3)) return false;
+        unsigned d = (op >> 12) & 7U;
+        msl_printf(m, "  { float _a=bi_m(as_f(%s),%u,0), _b=bi_m(as_f(%s),0,%u), _c=bi_m(as_f(%s),0,%u); ",
+                   s0, (op>>15)&1U, s1, (op>>16)&1U, s2, (op>>17)&1U);
+        if (d == 6) {
+            msl_printf(m, "int _sc=int(short((%s)&0xffffu)); ", s3);
+        } else {
+            msl_printf(m, "int _sc=int(%s); ", s3);
+        }
+        if (d == 4 || d == 5) {
+            msl_printf(m, "float _v=((_a==0.0f||_b==0.0f)?_c:fma(_a,_b,_c)); _v=ldexp(_v,_sc); fo=as_u(_v); }\n");
+        } else if (d == 7) {
+            msl_printf(m, "float _v=((_a==0.0f||_b==0.0f)?(_a+_c):fma(_a,_b,_c)); _v=ldexp(_v,_sc); fo=as_u(_v); }\n");
+        } else if (d < 4) {
+            msl_printf(m, "float _v=bi_cl(ldexp(fma(_a,_b,_c),_sc),%uu); fo=as_u(_v); }\n", d);
+        } else {
+            msl_printf(m, "float _v=ldexp(fma(_a,_b,_c),_sc); fo=as_u(_v); }\n");
+        }
+        return true;
+    }
+
+    /* *FMA_RSCALE.v2f16 (mask=0x7c0000, exact=0x680000) */
+    if ((op & 0x7c0000U) == 0x680000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2) ||
+            !msl_fmt_src(sh, cl, tup, s3_idx, true, s3)) return false;
+        unsigned d = (op >> 12) & 7U;
+        msl_printf(m, "  { float2 _a=bi_uh2(%s,2u,%u,0), _b=bi_uh2(%s,2u,0,%u), _c=bi_uh2(%s,2u,0,%u); "
+                      "uint _s3=%s; int _sc0=int(short(_s3&0xffffu)), _sc1=int(short(_s3>>16)); ",
+                   s0, (op>>15)&1U, s1, (op>>16)&1U, s2, (op>>17)&1U, s3);
+        if (d == 4 || d == 5) {
+            msl_printf(m, "float _v0=((_a.x==0.0f||_b.x==0.0f)?_c.x:fma(_a.x,_b.x,_c.x)); "
+                          "float _v1=((_a.y==0.0f||_b.y==0.0f)?_c.y:fma(_a.y,_b.y,_c.y)); "
+                          "fo=pk_h2(ldexp(_v0,_sc0),ldexp(_v1,_sc1)); }\n");
+        } else if (d == 7) {
+            msl_printf(m, "float _v0=((_a.x==0.0f||_b.x==0.0f)?(_a.x+_c.x):fma(_a.x,_b.x,_c.x)); "
+                          "float _v1=((_a.y==0.0f||_b.y==0.0f)?(_a.y+_c.y):fma(_a.y,_b.y,_c.y)); "
+                          "fo=pk_h2(ldexp(_v0,_sc0),ldexp(_v1,_sc1)); }\n");
+        } else if (d < 4) {
+            msl_printf(m, "fo=pk_h2(bi_cl(ldexp(fma(_a.x,_b.x,_c.x),_sc0),%uu),bi_cl(ldexp(fma(_a.y,_b.y,_c.y),_sc1),%uu)); }\n",
+                       d, d);
+        } else {
+            msl_printf(m, "fo=pk_h2(ldexp(fma(_a.x,_b.x,_c.x),_sc0),ldexp(fma(_a.y,_b.y,_c.y),_sc1)); }\n");
+        }
+        return true;
+    }
+    /* *VN_ASST1.f16 (mask=0x7ff000, exact=0x6eb000) */
+    if ((op & 0x7ff000U) == 0x6eb000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, true, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, true, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, true, s2)) return false;
+        bool mod_h = ((op >> 9) & 1U) != 0;
+        bool mod_l = ((op >> 10) & 1U) != 0;
+        unsigned neg2 = (op >> 11) & 1U;
+        msl_printf(m, "  { float2 _a=bi_uh2(%s,2u,0,0), _b=bi_uh2(%s,2u,0,0); float _c=bi_m(h0_f(%s),0,%u); ",
+                   s0, s1, s2, neg2);
+        if (mod_h && !mod_l) {
+            msl_printf(m, "float _r=_a.y*_a.y+_b.y*_b.y+_c; fo=pk_h2(_r,_r); }\n");
+        } else if (mod_l && !mod_h) {
+            msl_printf(m, "float _r=_a.x*_a.x+_b.x*_b.x+_c; fo=pk_h2(_r,_r); }\n");
+        } else {
+            msl_printf(m, "float _r=_a.x*_a.x+_a.y*_a.y+_b.x*_b.x+_b.y*_b.y+_c; fo=pk_h2(_r,_r); }\n");
+        }
+        return true;
+    }
+
+    return false;
+#undef MF_SRC
+}
+
+static bool msl_emit_branch_target(MslBuf *m, const BiShaderCacheEntry *sh,
+                                   const BiDecodedClause *cl, const BiDecodedTuple *tup,
+                                   unsigned s2_idx, const char *cond_expr)
+{
+    uint32_t target_lo = 0;
+    if ((s2_idx & 7U) == 4 || (s2_idx & 7U) == 5) {
+        if (!msl_eval_const_fau(sh, cl, tup, ((s2_idx & 7U) == 5), &target_lo)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if (target_lo == 0) {
+        msl_printf(m, "  if (%s) { _done = true; break; }\n", cond_expr);
+        return true;
+    }
+    uint32_t dst_ci = sh->num_clauses;
+    for (uint32_t k = 0; k < sh->num_clauses; k++) {
+        if ((uint32_t)(sh->shader_va + sh->clauses[k].byte_off) == target_lo) {
+            dst_ci = k;
+            break;
+        }
+    }
+    if (dst_ci >= sh->num_clauses) {
+        return false;
+    }
+    msl_printf(m, "  if (%s) { _br = true; _next_ci = %uu; }\n", cond_expr, dst_ci);
+    return true;
+}
+
+static bool msl_emit_add(MslBuf *m, const BiShaderCacheEntry *sh,
+                         const BiDecodedClause *cl, const BiDecodedTuple *tup,
+                         const uint32_t rsd[16], uint32_t rt0_reg_fmt,
+                         uint32_t var_fmts_packed,
+                         uint32_t *tex_mask,
+                         uint8_t tex_samp[MALI_METAL_MAX_TEX],
+                         uint8_t tex_samp_set[MALI_METAL_MAX_TEX],
+                         bool *saw_blend)
+{
+    uint32_t op = tup->add_bits;
+    unsigned s0_idx = op & 7U;
+    unsigned s1_idx = (op >> 3) & 7U;
+    unsigned s2_idx = (op >> 6) & 7U;
+    unsigned sr     = cl->staging_reg;
+    char s0[64], s1[64], s2[64];
+
+    /* +NOP / +BARRIER */
+    if (op == 0x03d964U || op == 0x0d7874U) {
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +MOV.i32 */
+    if ((op & 0x0ffff8U) == 0x03d968U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = %s;\n", s0);
+        return true;
+    }
+    /* +QUIET.f32 */
+    if ((op & 0x0ffff8U) == 0x03d970U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  { float _v=as_f(%s); ao=isnan(_v)?0x7fc00000u:as_u(_v); }\n", s0);
+        return true;
+    }
+    /* +IABS.s32 */
+    if ((op & 0x0ffff8U) == 0x03dea0U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = uint(abs(int(%s)));\n", s0);
+        return true;
+    }
+    /* +F32_TO_S32/U32.1 & .0, +S32/U32_TO_F32.1 & .0 */
+    if ((op & 0x0ffff8U) == 0x03cca0U || (op & 0x0fffc8U) == 0x03c980U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned rm = ((op & 0x0ffff8U) == 0x03cca0U) ? 4U : ((op >> 4) & 3U);
+        msl_printf(m, "  ao = uint(bi_f2s(as_f(%s), %uu));\n", s0, rm);
+        return true;
+    }
+    if ((op & 0x0ffff8U) == 0x03cca8U || (op & 0x0fffc8U) == 0x03c988U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned rm = ((op & 0x0ffff8U) == 0x03cca8U) ? 4U : ((op >> 4) & 3U);
+        msl_printf(m, "  ao = bi_f2u(as_f(%s), %uu);\n", s0, rm);
+        return true;
+    }
+    if ((op & 0x0ffff8U) == 0x03cd00U || (op & 0x0fffc8U) == 0x03cbc0U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = as_u(float(int(%s)));\n", s0);
+        return true;
+    }
+    if ((op & 0x0ffff8U) == 0x03cd08U || (op & 0x0fffc8U) == 0x03cbc8U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = as_u(float(%s));\n", s0);
+        return true;
+    }
+    /* +FREXPE.f32.log */
+    if ((op & 0x0fffe0U) == 0x03de20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  ao = bi_frexpe(bi_w(%s,%uu), true, false, false);\n", s0, wm);
+        return true;
+    }
+    /* +FREXPM.f32 (.sqrt / .log) */
+    if ((op & 0x0fff20U) == 0x03db20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  ao = as_u(bi_frexpm(bi_m(bi_w(%s,%uu),%u,0), false, %s));\n",
+                   s0, wm, (op>>6)&1U, ((op>>7)&1U) ? "true" : "false");
+        return true;
+    }
+    if ((op & 0x0fff20U) == 0x03da20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  ao = as_u(bi_frexpm(bi_m(bi_w(%s,%uu),%u,%u), true, false));\n",
+                   s0, wm, (op>>6)&1U, (op>>7)&1U);
+        return true;
+    }
+    /* +FREXPE.f32 */
+    if ((op & 0x0ffea0U) == 0x03dc20U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  ao = bi_frexpe(bi_w(%s,%uu), false, %s, %s);\n",
+                   s0, wm, ((op>>8)&1U) ? "true" : "false", ((op>>6)&1U) ? "true" : "false");
+        return true;
+    }
+    /* +FLOGD.f32 */
+    if ((op & 0x0ffff8U) == 0x066340U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = as_u(bi_flogd(as_f(%s)));\n", s0);
+        return true;
+    }
+    /* +F16_TO_F32 */
+    if ((op & 0x0ffff0U) == 0x03cd10U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = as_u(%s(%s));\n", ((op >> 3) & 1U) ? "h1_f" : "h0_f", s0);
+        return true;
+    }
+    /* +S16/U16_TO_F32, +S16/U16_TO_32 */
+    if ((op & 0x0fffe8U) == 0x03cce0U || (op & 0x0fffe8U) == 0x03cce8U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned sh = ((op >> 4) & 1U) ? 16 : 0;
+        if (op & 8U) {
+            msl_printf(m, "  ao = as_u(float(((%s)>>%u)&0xffffu));\n", s0, sh);
+        } else {
+            msl_printf(m, "  ao = as_u(float(int(short(((%s)>>%u)&0xffffu))));\n", s0, sh);
+        }
+        return true;
+    }
+    if ((op & 0x0fffe8U) == 0x03ccc0U || (op & 0x0fffe8U) == 0x03ccc8U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned sh = ((op >> 4) & 1U) ? 16 : 0;
+        if (op & 8U) {
+            msl_printf(m, "  ao = ((%s)>>%u)&0xffffu;\n", s0, sh);
+        } else {
+            msl_printf(m, "  ao = uint(int(short(((%s)>>%u)&0xffffu)));\n", s0, sh);
+        }
+        return true;
+    }
+    /* +SWZ.v2i16 */
+    if ((op & 0x0fffc8U) == 0x03d948U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  { uint2 _v=bi_uu16(%s,%uu); ao=_v.x|(_v.y<<16); }\n", s0, (op >> 4) & 3U);
+        return true;
+    }
+    /* +QUIET.v2f16 */
+    if ((op & 0x0fffc8U) == 0x03d900U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  { float2 _v=bi_uh2(%s,%uu,0,0); ao=pk_h2(_v.x,_v.y); }\n", s0, (op >> 4) & 3U);
+        return true;
+    }
+    /* +FRCP_APPROX / +FRCP.f32 */
+    if ((op & 0x0fffc0U) == 0x067000U || (op & 0x0fffa0U) == 0x066000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = as_u(1.0f / bi_m(as_f(%s),%u,%u));\n", s0, (op>>4)&1U, (op>>3)&1U);
+        return true;
+    }
+    /* +FRSQ_APPROX / +FRSQ.f32 */
+    if ((op & 0x0fffc0U) == 0x067100U || (op & 0x0fffa0U) == 0x066100U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = as_u(rsqrt(bi_m(as_f(%s),%u,%u)));\n", s0, (op>>4)&1U, (op>>3)&1U);
+        return true;
+    }
+    /* +FRCP.f16 / +FRSQ.f16 */
+    if ((op & 0x0ffec0U) == 0x067080U || (op & 0x0ffec0U) == 0x067280U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        bool is_rsq = ((op & 0x0ffec0U) == 0x067280U);
+        msl_printf(m, "  { float _v=bi_m(%s(%s),%u,%u); float _r=%s(_v); ao=pk_h2(_r,_r); }\n",
+                   ((op>>8)&1U) ? "h1_f" : "h0_f", s0, (op>>4)&1U, (op>>3)&1U,
+                   is_rsq ? "rsqrt" : "1.0f/");
+        return true;
+    }
+    /* +ATEST */
+    if ((op & 0x0fff00U) == 0x0c8f00U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        unsigned afunc = rsd ? ((rsd[9] >> 21) & 7U) : 0U;
+        if (afunc >= 1 && afunc <= 6) {
+            return false; /* rare legacy alpha-test -> CPU fallback */
+        }
+        bool a2c = rsd && (((rsd[9] >> 17) & 1U) != 0);
+        bool a2c_inv = rsd && (((rsd[9] >> 18) & 1U) != 0);
+        unsigned w1 = (op >> 6) & 3U;
+        unsigned wm = (w1 >= 2) ? (w1 - 1) : 0;
+        msl_printf(m, "  { uint _cov = %s;\n", s0);
+        if (a2c) {
+            msl_printf(m, "    float _al = bi_w(%s,%uu); bool _z=(_al<=0.0f); if (%s_z) _cov=0u;\n",
+                       s1, wm, a2c_inv ? "!" : "");
+        }
+        if (sr < 64) {
+            msl_printf(m, "    r[%u] = _cov;\n", sr);
+        }
+        if (cl->td) {
+            msl_printf(m, "    if (_cov == 0u) discard_fragment();\n");
+        }
+        msl_printf(m, "    ao = _cov; }\n");
+        return true;
+    }
+    /* +MKVEC.v2i16 */
+    if ((op & 0x0fff00U) == 0x075300U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        msl_printf(m, "  ao = (((%s)>>%u)&0xffffu)|((((%s)>>%u)&0xffffu)<<16);\n",
+                   s0, ((op>>6)&1U)?16:0, s1, ((op>>7)&1U)?16:0);
+        return true;
+    }
+    /* +IADD.0 / +ISUB.0 */
+    if ((op & 0x0ffe40U) == 0x0bc600U || (op & 0x0ffe40U) == 0x0bd600U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        bool is_sub = ((op & 0x0ffe40U) == 0x0bd600U);
+        bool sat = ((op >> 8) & 1U) != 0;
+        if (sat) {
+            return false;
+        }
+        msl_printf(m, "  ao = (%s) %c (%s);\n", s0, is_sub ? '-' : '+', s1);
+        return true;
+    }
+    /* +JUMP / +BRANCH_NO_DIVERG / +BRANCH_DIVERG */
+    if ((op & 0x0ffe3fU) == 0x06fe34U || (op & 0x0ffe3fU) == 0x06fa34U ||
+        (op & 0x0ffe3fU) == 0x06f83cU) {
+        msl_printf(m, "  ao = 0u;\n");
+        return msl_emit_branch_target(m, sh, cl, tup, s2_idx, "true");
+    }
+    /* +BLEND */
+    if ((op & 0x0ffe00U) == 0x0ca800U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        if (tup->fau_idx >= 9 && tup->fau_idx <= 15) {
+            return false; /* MRT RT1..RT7 -> CPU fallback */
+        }
+        *saw_blend = true;
+        msl_printf(m, "  if ((%s) != 0u) {\n", s0);
+        if (rt0_reg_fmt == 0) {
+            msl_printf(m, "    _out = float4(h0_f(r[%u]), h1_f(r[%u]), h0_f(r[%u]), h1_f(r[%u]));\n",
+                       sr, sr, (sr + 1) & 63, (sr + 1) & 63);
+        } else {
+            msl_printf(m, "    _out = float4(as_f(r[%u]), as_f(r[%u]), as_f(r[%u]), as_f(r[%u]));\n",
+                       sr, (sr + 1) & 63, (sr + 2) & 63, (sr + 3) & 63);
+        }
+        msl_printf(m, "    _out = select(_out, float4(0.0f), isnan(_out));\n");
+        msl_printf(m, "    _wrote = true;\n  }\n  ao = 0u;\n");
+        return true;
+    }
+    /* +VAR_TEX */
+    if ((op & 0x0ffd00U) == 0x0ca000U || (op & 0x0ffd00U) == 0x0ca100U) {
+        bool is_f16 = ((op >> 8) & 1U) != 0;
+        unsigned var_idx = op & 7U;
+        unsigned tex_idx = (op >> 3) & 3U;
+        if (var_idx >= MALI_METAL_MAX_VARS) return false;
+        if (!msl_register_tex(tex_mask, tex_samp, tex_samp_set, tex_idx, tex_idx)) return false;
+        char expr[96];
+        snprintf(expr, sizeof(expr), "tex%u.sample(samp%u, in.v%u.xy)", tex_idx, tex_idx, var_idx);
+        msl_emit_pack_tex(m, sr, is_f16, 0, 0xfU, expr);
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +LD_VAR_FLAT_IMM.1 */
+    if ((op & 0x0ffc00U) == 0x0cf800U) {
+        unsigned var_idx = (op >> 3) & 0x1fU;
+        unsigned vecsize = (op >> 8) & 3U;
+        if (!msl_emit_load_var(m, sr, var_idx, true, vecsize, MALI_REGFMT_AUTO, var_fmts_packed)) {
+            return false;
+        }
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +TEXC (immediate-index 2D sample or texelFetch) */
+    if ((op & 0x0ffc00U) == 0x0d7000U) {
+        uint32_t desc = 0;
+        if ((s2_idx & 7U) == 4 && tup->fau_fast_kind == BI_FAU_CONST) {
+            desc = tup->fau_const_lo;
+        } else if ((s2_idx & 7U) == 5 && tup->fau_fast_kind == BI_FAU_CONST) {
+            desc = tup->fau_const_hi;
+        } else {
+            return false;
+        }
+        bool imm_idx = ((desc >> 11) & 1U) != 0;
+        if (!imm_idx && ((desc >> 2) & 3U) == 1U) {
+            /* Dual texturing */
+            if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+                !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+            unsigned samp0 = desc & 3U, tex0 = (desc >> 4) & 3U;
+            unsigned samp1 = (desc >> 6) & 3U, tex1 = (desc >> 8) & 3U;
+            unsigned sr1 = (desc >> 12) & 0x3fU;
+            unsigned fmt1 = (desc >> 18) & 7U, mask1 = (desc >> 21) & 0xfU;
+            unsigned fmt0 = (desc >> 25) & 7U, mask0 = (desc >> 28) & 0xfU;
+            if (!msl_register_tex(tex_mask, tex_samp, tex_samp_set, tex0, samp0)) return false;
+            if (!msl_register_tex(tex_mask, tex_samp, tex_samp_set, tex1, samp1)) return false;
+            char e0[128], e1[128];
+            snprintf(e0, sizeof(e0), "tex%u.sample(samp%u, float2(as_f(%s), as_f(%s)))", tex0, tex0, s0, s1);
+            snprintf(e1, sizeof(e1), "tex%u.sample(samp%u, float2(as_f(%s), as_f(%s)))", tex1, tex1, s0, s1);
+            msl_emit_pack_tex(m, sr, fmt0 < 4, fmt0 & 3U, mask0, e0);
+            msl_emit_pack_tex(m, sr1, fmt1 < 4, fmt1 & 3U, mask1, e1);
+            msl_printf(m, "  ao = 0u;\n");
+            return true;
+        }
+        if (!imm_idx) {
+            return false;
+        }
+        unsigned tex_op   = (desc >> 12) & 7U;
+        bool has_offset   = ((desc >> 15) & 1U) != 0;
+        bool has_shadow   = ((desc >> 16) & 1U) != 0;
+        bool has_array    = ((desc >> 17) & 1U) != 0;
+        unsigned dim      = (desc >> 18) & 3U;
+        unsigned lod_mode = (desc >> 20) & 7U;
+        unsigned fmt      = (desc >> 24) & 0xfU;
+        unsigned mask     = (desc >> 28) & 0xfU;
+        unsigned tex_idx  = (desc >> 4) & 0x7fU;
+        unsigned samp_idx = desc & 0xfU;
+        if (has_offset || has_shadow || has_array || dim == 3) {
+            return false;
+        }
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        if (!msl_register_tex(tex_mask, tex_samp, tex_samp_set, tex_idx, samp_idx)) return false;
+        char expr[192];
+        if (tex_op == 6 && lod_mode <= 3) {
+            snprintf(expr, sizeof(expr),
+                     "tex%u.read(uint2(clamp(int(%s),0,int(u.tex_dims[%u].x)-1), clamp(int(%s),0,int(u.tex_dims[%u].y)-1)))",
+                     tex_idx, s0, tex_idx, s1, tex_idx);
+        } else {
+            snprintf(expr, sizeof(expr),
+                     "tex%u.sample(samp%u, float2(as_f(%s), as_f(%s)))",
+                     tex_idx, tex_idx, s0, s1);
+        }
+        bool is_f16 = (fmt < 4) || (fmt == 12) || (fmt == 13);
+        unsigned clamp_m = (fmt < 8) ? (fmt & 3U) : 0U;
+        msl_emit_pack_tex(m, sr, is_f16, clamp_m, mask, expr);
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +ICMP.{i32,s32,u32} */
+    if ((op & 0x0ffb80U) == 0x07b300U || (op & 0x0ffb80U) == 0x07b200U ||
+        (op & 0x0ffb80U) == 0x07b280U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        unsigned rt = ((op >> 10) & 1U) ? 2U : 0U;
+        if ((op & 0x0ffb80U) == 0x07b300U) {
+            msl_printf(m, "  ao = bi_cr32((%s) %s (%s), %uu);\n", s0, ((op>>6)&1U)?"!=":"==", s1, rt);
+        } else if ((op & 0x0ffb80U) == 0x07b200U) {
+            msl_printf(m, "  ao = bi_cr32(int(%s) %s int(%s), %uu);\n", s0, ((op>>6)&1U)?">=":">", s1, rt);
+        } else {
+            msl_printf(m, "  ao = bi_cr32((%s) %s (%s), %uu);\n", s0, ((op>>6)&1U)?">=":">", s1, rt);
+        }
+        return true;
+    }
+    /* +FROUND.f32 / +FROUND.v2f16 */
+    if ((op & 0x0ff860U) == 0x03e820U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned w0 = (op >> 3) & 3U;
+        unsigned wm = (w0 >= 2) ? (w0 - 1) : 0;
+        msl_printf(m, "  ao = as_u(bi_rnd(bi_m(bi_w(%s,%uu),%u,%u),%uu));\n",
+                   s0, wm, (op>>7)&1U, (op>>8)&1U, (op>>9)&3U);
+        return true;
+    }
+    if ((op & 0x0ff860U) == 0x03e800U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned rm = (op >> 9) & 3U;
+        msl_printf(m, "  { float2 _v=bi_uh2(%s,%uu,%u,%u); ao=pk_h2(bi_rnd(_v.x,%uu),bi_rnd(_v.y,%uu)); }\n",
+                   s0, (op>>3)&3U, (op>>7)&1U, (op>>8)&1U, rm, rm);
+        return true;
+    }
+    /* +DISCARD.f32 */
+    if ((op & 0x0ff800U) == 0x0c8800U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        static const uint8_t d_widen[5][2] = { {1,1}, {2,1}, {1,2}, {2,2}, {0,0} };
+        static const uint8_t cm_map[4] = { 0, 3, 4, 5 };
+        unsigned cm = (op >> 6) & 3U, wm = (op >> 8) & 7U;
+        unsigned w0 = (wm < 5) ? d_widen[wm][0] : 0;
+        unsigned w1 = (wm < 5) ? d_widen[wm][1] : 0;
+        msl_printf(m, "  if (bi_fc(bi_w(%s,%uu), bi_w(%s,%uu), %uu)) discard_fragment();\n  ao = 0u;\n",
+                   s0, w0, s1, w1, cm_map[cm]);
+        return true;
+    }
+    /* +MUX.i32 */
+    if ((op & 0x0ff800U) == 0x074000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, false, s2)) return false;
+        switch ((op >> 9) & 3U) {
+        case 0: msl_printf(m, "  ao = (int(%s) < 0) ? (%s) : (%s);\n", s2, s0, s1); break;
+        case 1: msl_printf(m, "  ao = ((%s) == 0u) ? (%s) : (%s);\n", s2, s0, s1); break;
+        case 2: msl_printf(m, "  ao = (((%s) & 0x7fffffffu) == 0u) ? (%s) : (%s);\n", s2, s0, s1); break;
+        default: msl_printf(m, "  { uint _c=%s; ao = (_c & (%s)) | (~_c & (%s)); }\n", s2, s0, s1); break;
+        }
+        return true;
+    }
+    /* +BRANCHZ */
+    if ((op & 0x0ff000U) == 0x06f000U && ((op >> 4) & 3U) < 3U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        unsigned wmode = (op >> 4) & 3U, bit3 = (op >> 3) & 1U, cmp_hi = (op >> 9) & 7U;
+        char cexpr[160];
+        if (cmp_hi == 4) {
+            if (wmode == 0) snprintf(cexpr, sizeof(cexpr), "((%s)%s0u)", s0, bit3?"==":"!=");
+            else if (wmode == 1) snprintf(cexpr, sizeof(cexpr), "(((%s)>>16)%s0u)", s0, bit3?"==":"!=");
+            else snprintf(cexpr, sizeof(cexpr), "(((%s)&0xffffu)%s0u)", s0, bit3?"==":"!=");
+        } else if (cmp_hi < 4) {
+            static const char *const cs[4] = { "<", "<=", ">=", ">" };
+            if (bit3) {
+                if (wmode == 0) snprintf(cexpr, sizeof(cexpr), "(int(%s)%s0)", s0, cs[cmp_hi]);
+                else if (wmode == 1) snprintf(cexpr, sizeof(cexpr), "(int(short((%s)>>16))%s0)", s0, cs[cmp_hi]);
+                else snprintf(cexpr, sizeof(cexpr), "(int(short((%s)&0xffffu))%s0)", s0, cs[cmp_hi]);
+            } else {
+                if (wmode == 0) snprintf(cexpr, sizeof(cexpr), "((%s)%s0u)", s0, cs[cmp_hi]);
+                else if (wmode == 1) snprintf(cexpr, sizeof(cexpr), "(((%s)>>16)%s0u)", s0, cs[cmp_hi]);
+                else snprintf(cexpr, sizeof(cexpr), "(((%s)&0xffffu)%s0u)", s0, cs[cmp_hi]);
+            }
+        } else {
+            static const uint8_t fz_cmp[6] = { 3, 0, 2, 1, 5, 4 };
+            unsigned key = ((cmp_hi << 1) | bit3) - 10U;
+            if (key >= 6) return false;
+            const char *fexpr = (wmode == 0) ? "as_f" : (wmode == 1 ? "h1_f" : "h0_f");
+            snprintf(cexpr, sizeof(cexpr), "bi_fc(%s(%s), 0.0f, %uu)", fexpr, s0, fz_cmp[key]);
+        }
+        msl_printf(m, "  ao = 0u;\n");
+        return msl_emit_branch_target(m, sh, cl, tup, s2_idx, cexpr);
+    }
+    /* +V2F32_TO_V2F16 */
+    if ((op & 0x0fe000U) == 0x076000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        unsigned ab = (op >> 6) & 1U, ng = (op >> 7) & 1U, cm = (op >> 8) & 3U;
+        msl_printf(m, "  ao = pk_h2(bi_cl(bi_m(as_f(%s),%u,%u),%uu), bi_cl(bi_m(as_f(%s),%u,%u),%uu));\n",
+                   s0, ab, ng, cm, s1, ab, ng, cm);
+        return true;
+    }
+    /* +LD_VAR_SPECIAL.1 / .0 */
+    if ((op & 0x0fc3e0U) == 0x0cc0a0U || (op & 0x07c3e0U) == 0x0500a0U) {
+        bool is_f16 = ((op & 0x07c3e0U) == 0x0500a0U) && (((op >> 19) & 1U) != 0);
+        unsigned vname = (op >> 3) & 3U;
+        if (vname == 0) {
+            if (is_f16) msl_printf(m, "  r[%u] = pk_h2(0.5f, 0.5f);\n", sr);
+            else msl_printf(m, "  r[%u] = as_u(0.5f); r[%u] = as_u(0.5f);\n", sr, (sr+1)&63);
+        } else if (vname == 2) {
+            msl_printf(m, "  r[%u] = %s(in.pos.w);\n", sr, is_f16 ? "pk_h2(in.pos.w,0.0f)+0u*" : "as_u");
+            if (is_f16) {
+                return false;
+            }
+        } else if (vname == 3) {
+            if (is_f16) return false;
+            msl_printf(m, "  r[%u] = as_u(in.pos.z);\n", sr);
+        }
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +LD_VAR_IMM.1 */
+    if ((op & 0x0fc000U) == 0x0cc000U) {
+        unsigned var_idx = (op >> 3) & 0x1fU;
+        unsigned vecsize = (op >> 8) & 3U;
+        if (!msl_emit_load_var(m, sr, var_idx, false, vecsize, MALI_REGFMT_AUTO, var_fmts_packed)) {
+            return false;
+        }
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +MUX.v2i16 */
+    if ((op & 0x0fc000U) == 0x070000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1) ||
+            !msl_fmt_src(sh, cl, tup, s2_idx, false, s2)) return false;
+        unsigned swa = ((op >> 13) & 1U) ? 1 : 2;
+        unsigned swb = ((op >> 12) & 1U) ? 1 : 2;
+        unsigned swc = ((op >> 11) & 1U) ? 1 : 2;
+        unsigned md  = (op >> 9) & 3U;
+        msl_printf(m, "  { uint2 _a=bi_uu16(%s,%uu), _b=bi_uu16(%s,%uu), _c=bi_uu16(%s,%uu); uint _r0,_r1; ",
+                   s0, swa, s1, swb, s2, swc);
+        if (md == 0) msl_printf(m, "_r0=(short(_c.x)<0)?_a.x:_b.x; _r1=(short(_c.y)<0)?_a.y:_b.y; ");
+        else if (md == 1) msl_printf(m, "_r0=(_c.x==0u)?_a.x:_b.x; _r1=(_c.y==0u)?_a.y:_b.y; ");
+        else if (md == 2) msl_printf(m, "_r0=((_c.x&0x7fffu)==0u)?_a.x:_b.x; _r1=((_c.y&0x7fffu)==0u)?_a.y:_b.y; ");
+        else msl_printf(m, "_r0=(_c.x&_a.x)|((~_c.x&_b.x)&0xffffu); _r1=(_c.y&_a.y)|((~_c.y&_b.y)&0xffffu); ");
+        msl_printf(m, "ao=(_r0&0xffffu)|((_r1&0xffffu)<<16); }\n");
+        return true;
+    }
+    /* +CLPER.i32 */
+    if ((op & 0x0fc000U) == 0x07c000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0)) return false;
+        msl_printf(m, "  ao = %s;\n", s0);
+        return true;
+    }
+    /* +TEXS_2D.{f32,f16} */
+    if ((op & 0x0fc000U) == 0x058000U || (op & 0x0fc000U) == 0x0d8000U) {
+        bool is_f16 = ((op >> 19) & 1U) != 0;
+        unsigned tex_idx  = (op >> 6) & 7U;
+        unsigned samp_idx = (op >> 10) & 7U;
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        if (!msl_register_tex(tex_mask, tex_samp, tex_samp_set, tex_idx, samp_idx)) return false;
+        char expr[160];
+        snprintf(expr, sizeof(expr), "tex%u.sample(samp%u, float2(as_f(%s), as_f(%s)))",
+                 tex_idx, tex_idx, s0, s1);
+        msl_emit_pack_tex(m, sr, is_f16, 0, 0xfU, expr);
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +BRANCH */
+    if ((op & 0x0f8000U) == 0x068000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        unsigned gt = (s0_idx > s1_idx) ? 1U : 0U;
+        unsigned idx = ((op >> 12) & 7U) | (((op >> 9) & 7U) << 3);
+        const BiBranchEntry *be = &bi_branch_lut[gt][idx];
+        char cexpr[192];
+        static const char *const ics[6] = { "==", "!=", "<", "<=", ">", ">=" };
+        switch (be->dtype) {
+        case BR_T_F32:
+            snprintf(cexpr, sizeof(cexpr), "bi_fc(bi_w(%s,%uu), bi_w(%s,%uu), %uu)",
+                     s0, be->w0, s1, be->w1, be->cmpf);
+            break;
+        case BR_T_F16:
+            snprintf(cexpr, sizeof(cexpr), "bi_fc(%s(%s), %s(%s), %uu)",
+                     (be->w0 == 2) ? "h1_f" : "h0_f", s0,
+                     (be->w1 == 2) ? "h1_f" : "h0_f", s1, be->cmpf);
+            break;
+        case BR_T_I32:
+            snprintf(cexpr, sizeof(cexpr), "((%s)%s(%s))", s0, (be->cmpf == BR_C_EQ) ? "==" : "!=", s1);
+            break;
+        case BR_T_S32:
+            if (be->cmpf >= 6) return false;
+            snprintf(cexpr, sizeof(cexpr), "(int(%s)%sint(%s))", s0, ics[be->cmpf], s1);
+            break;
+        case BR_T_U32:
+            if (be->cmpf >= 6) return false;
+            snprintf(cexpr, sizeof(cexpr), "((%s)%s(%s))", s0, ics[be->cmpf], s1);
+            break;
+        default:
+            return false;
+        }
+        msl_printf(m, "  ao = 0u;\n");
+        return msl_emit_branch_target(m, sh, cl, tup, s2_idx, cexpr);
+    }
+    /* +FMAX/+FMIN.v2f16 */
+    if ((op & 0x0f8000U) == 0x080000U || (op & 0x0f8000U) == 0x090000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        bool is_min = ((op >> 16) & 1U) != 0;
+        bool gt = (s0_idx > s1_idx), b6 = ((op >> 6) & 1U) != 0;
+        unsigned a0 = gt ? 1 : (b6 ? 1 : 0), a1 = gt ? (b6 ? 1 : 0) : 0;
+        unsigned sem = (op >> 13) & 3U;
+        const char *fn = is_min ? "bi_fmin" : "bi_fmax";
+        msl_printf(m, "  { float2 _a=bi_uh2(%s,%uu,%u,%u), _b=bi_uh2(%s,%uu,%u,%u); ao=pk_h2(%s(_a.x,_b.x,%uu),%s(_a.y,_b.y,%uu)); }\n",
+                   s0, (op>>9)&3U, a0, (op>>7)&1U, s1, (op>>11)&3U, a1, (op>>8)&1U, fn, sem, fn, sem);
+        return true;
+    }
+    /* +FMAX/+FMIN.f32 */
+    if ((op & 0x0f0600U) == 0x000000U || (op & 0x0f0600U) == 0x010000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        bool is_min = ((op >> 16) & 1U) != 0;
+        msl_printf(m, "  ao = as_u(bi_cl(%s(bi_m(as_f(%s),%u,%u), bi_m(as_f(%s),%u,%u), %uu), %uu));\n",
+                   is_min ? "bi_fmin" : "bi_fmax",
+                   s0, (op>>15)&1U, (op>>7)&1U, s1, (op>>6)&1U, (op>>8)&1U,
+                   (op>>13)&3U, (op>>11)&3U);
+        return true;
+    }
+    /* +FADD.f32.0 */
+    if ((op & 0x0f0000U) == 0x020000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        unsigned widx = (op >> 9) & 3U;
+        unsigned w0 = bi_widen2_lut[widx][0], w1 = bi_widen2_lut[widx][1];
+        msl_printf(m, "  { float _r=bi_cl(bi_m(bi_w(%s,%uu),%u,%u)+bi_m(bi_w(%s,%uu),%u,%u),%uu); %s ao=as_u(_r); }\n",
+                   s0, w0, (op>>15)&1U, (op>>7)&1U, s1, w1, (op>>6)&1U, (op>>8)&1U,
+                   (op>>11)&3U, cl->suppress_nan ? "if(isnan(_r)) _r=0.0f;" : "");
+        return true;
+    }
+    /* +FADD.v2f16 */
+    if ((op & 0x0f0000U) == 0x0a0000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        msl_printf(m, "  { float2 _r=bi_uh2(%s,%uu,%u,%u)+bi_uh2(%s,%uu,%u,%u); ao=pk_h2(_r.x,_r.y); }\n",
+                   s0, (op>>9)&3U, (op>>15)&1U, (op>>7)&1U, s1, (op>>11)&3U, (op>>6)&1U, (op>>8)&1U);
+        return true;
+    }
+    /* +FCMP.f32 */
+    if ((op & 0x0f0000U) == 0x030000U && (op & 0x0fc000U) != 0x03c000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        unsigned widx = (op >> 9) & 3U;
+        unsigned w0 = bi_widen2_lut[widx][0], w1 = bi_widen2_lut[widx][1];
+        msl_printf(m, "  ao = bi_cr32(bi_fc(bi_m(bi_w(%s,%uu),%u,%u), bi_m(bi_w(%s,%uu),%u,0), %uu), %uu);\n",
+                   s0, w0, (op>>11)&1U, (op>>13)&1U, s1, w1, (op>>12)&1U,
+                   (op>>6)&7U, (op>>14)&3U);
+        return true;
+    }
+    /* +FCMP.v2f16 */
+    if ((op & 0x0f0000U) == 0x0b0000U && (op & 0x0fc000U) != 0x0bc000U) {
+        if (!msl_fmt_src(sh, cl, tup, s0_idx, false, s0) ||
+            !msl_fmt_src(sh, cl, tup, s1_idx, false, s1)) return false;
+        unsigned cf = (op >> 6) & 7U, rt = (op >> 14) & 3U;
+        msl_printf(m, "  { float2 _a=bi_uh2(%s,%uu,0,%u), _b=bi_uh2(%s,%uu,0,0); ao=bi_cr16(bi_fc(_a.x,_b.x,%uu),%uu)|(bi_cr16(bi_fc(_a.y,_b.y,%uu),%uu)<<16); }\n",
+                   s0, (op>>9)&3U, (op>>13)&1U, s1, (op>>11)&3U, cf, rt, cf, rt);
+        return true;
+    }
+    /* +LD_VAR_FLAT_IMM.0 */
+    if ((op & 0x07f800U) == 0x053800U) {
+        static const uint8_t flat_fmt[4] = {
+            MALI_REGFMT_F32, MALI_REGFMT_U32, MALI_REGFMT_F16, MALI_REGFMT_S32
+        };
+        unsigned var_idx = (op >> 3) & 0x1fU;
+        unsigned vecsize = (op >> 8) & 3U;
+        unsigned fk = ((op >> 10) & 1U) | (((op >> 19) & 1U) << 1);
+        if (!msl_emit_load_var(m, sr, var_idx, true, vecsize, flat_fmt[fk], var_fmts_packed)) {
+            return false;
+        }
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+    /* +LD_VAR_IMM.0 */
+    if ((op & 0x07c000U) == 0x050000U) {
+        unsigned var_idx = (op >> 3) & 0x1fU;
+        unsigned vecsize = (op >> 8) & 3U;
+        unsigned rfmt = ((op >> 19) & 1U) ? MALI_REGFMT_F16 : MALI_REGFMT_F32;
+        if (!msl_emit_load_var(m, sr, var_idx, false, vecsize, rfmt, var_fmts_packed)) {
+            return false;
+        }
+        msl_printf(m, "  ao = 0u;\n");
+        return true;
+    }
+
+    return false;
+}
+
+static bool msl_emit_wb(MslBuf *m, uint8_t op, uint8_t reg, const char *val)
+{
+    reg &= 63U;
+    switch (op) {
+    case BI_OP_WRITE:
+        msl_printf(m, "  r[%u] = %s;\n", reg, val);
+        break;
+    case BI_OP_WRITE_LO:
+        msl_printf(m, "  r[%u] = (r[%u] & 0xffff0000u) | ((%s) & 0xffffu);\n", reg, reg, val);
+        break;
+    case BI_OP_WRITE_HI:
+        msl_printf(m, "  r[%u] = (r[%u] & 0x0000ffffu) | ((%s) & 0xffff0000u);\n", reg, reg, val);
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
+#define BI_MSL_CACHE_SIZE 128
+
+typedef struct {
+    bool     valid;
+    bool     supported;
+    uint64_t shader_key;
+    uint32_t tex_mask;
+    uint8_t  tex_samp[MALI_METAL_MAX_TEX];
+    uint64_t lru;
+} BiMslCacheEntry;
+
+static BiMslCacheEntry g_msl_cache[BI_MSL_CACHE_SIZE];
+static uint64_t        g_msl_lru = 1;
+
+static uint64_t bi_compute_msl_key(const BiShaderCacheEntry *sh,
+                                   uint32_t rsd15, uint32_t rsd9_atest,
+                                   uint32_t rt0_reg_fmt,
+                                   uint32_t var_fmts_packed)
+{
+    uint64_t h = 14695981039346656037ULL;
+    h = (h ^ sh->num_clauses) * 1099511628211ULL;
+    h = (h ^ ((uint64_t)rsd15 << 32 | rsd9_atest)) * 1099511628211ULL;
+    h = (h ^ ((uint64_t)var_fmts_packed << 8 | rt0_reg_fmt)) * 1099511628211ULL;
+    for (uint32_t ci = 0; ci < sh->num_clauses; ci++) {
+        const BiDecodedClause *cl = &sh->clauses[ci];
+        h = (h ^ (((uint64_t)cl->num_tuples << 24) | ((uint64_t)cl->staging_reg << 8) |
+                  ((uint64_t)cl->flow_control << 2) | (cl->td ? 1u : 0u))) * 1099511628211ULL;
+        for (unsigned ti = 0; ti < cl->num_tuples; ti++) {
+            const BiDecodedTuple *t = &cl->tuples[ti];
+            uint64_t w0 = ((uint64_t)t->fma_bits << 24) | t->add_bits;
+            uint64_t w1 = ((uint64_t)t->fau_const_hi << 32) | t->fau_const_lo;
+            uint64_t w2 = ((uint64_t)t->r0) | ((uint64_t)t->r1 << 8) |
+                          ((uint64_t)t->r2 << 16) | ((uint64_t)t->fau_idx << 24) |
+                          ((uint64_t)t->wb_fma_op << 32) | ((uint64_t)t->wb_fma_reg << 40) |
+                          ((uint64_t)t->wb_add_op << 48) | ((uint64_t)t->wb_add_reg << 56);
+            h = (h ^ w0) * 1099511628211ULL;
+            h = (h ^ w1) * 1099511628211ULL;
+            h = (h ^ w2) * 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+static const char *const kMslPrologue =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct MaliUniforms {\n"
+"  uint2 push_u[128]; float4 tex_dims[4];\n"
+"  uint fb_w; uint fb_h; uint prim_id; uint coverage;\n"
+"};\n"
+"struct MaliFragIn {\n"
+"  float4 pos [[position]];\n"
+"  float4 v0; float4 v1; float4 v2; float4 v3;\n"
+"  float4 v4; float4 v5; float4 v6; float4 v7;\n"
+"  float4 f0 [[flat]]; float4 f1 [[flat]]; float4 f2 [[flat]]; float4 f3 [[flat]];\n"
+"  float4 f4 [[flat]]; float4 f5 [[flat]]; float4 f6 [[flat]]; float4 f7 [[flat]];\n"
+"  uint4  u0 [[flat]]; uint4  u1 [[flat]]; uint4  u2 [[flat]]; uint4  u3 [[flat]];\n"
+"  uint4  u4 [[flat]]; uint4  u5 [[flat]]; uint4  u6 [[flat]]; uint4  u7 [[flat]];\n"
+"};\n"
+"inline float as_f(uint u) { return as_type<float>(u); }\n"
+"inline uint as_u(float f) { return as_type<uint>(f); }\n"
+"inline float h0_f(uint u) { return float(as_type<half>(ushort(u & 0xffffu))); }\n"
+"inline float h1_f(uint u) { return float(as_type<half>(ushort(u >> 16))); }\n"
+"inline uint pk_h2(float a, float b) { return as_type<uint>(half2(half(a), half(b))); }\n"
+"inline float bi_w(uint u, uint w) { return (w==1u)?h0_f(u):((w==2u)?h1_f(u):as_f(u)); }\n"
+"inline float bi_m(float v, bool ab, bool ng) { if(ab) v=fabs(v); if(ng) v=-v; return v; }\n"
+"inline float bi_cl(float v, uint c) {\n"
+"  if (c==0u) return v; if (isnan(v)) return 0.0f;\n"
+"  if (c==1u) return max(v, 0.0f); if (c==2u) return clamp(v, -1.0f, 1.0f); return saturate(v);\n"
+"}\n"
+"inline float2 bi_uh2(uint u, uint sw, bool ab, bool ng) {\n"
+"  float l=h0_f(u), h=h1_f(u);\n"
+"  float2 r = (sw==0u)?float2(l,l):((sw==1u)?float2(h,l):((sw==2u)?float2(l,h):float2(h,h)));\n"
+"  if (ab) r = fabs(r); if (ng) r = -r; return r;\n"
+"}\n"
+"inline uint2 bi_uu16(uint u, uint sw) {\n"
+"  uint l=u&0xffffu, h=u>>16;\n"
+"  return (sw==0u)?uint2(l,l):((sw==1u)?uint2(h,l):((sw==2u)?uint2(l,h):uint2(h,h)));\n"
+"}\n"
+"inline bool bi_fc(float a, float b, uint cf) {\n"
+"  switch(cf) {\n"
+"  case 0u: return a==b; case 1u: return a>b; case 2u: return a>=b; case 3u: return a!=b;\n"
+"  case 4u: return a<b; case 5u: return a<=b; default: return true; }\n"
+"}\n"
+"inline uint bi_cr32(bool c, uint rt) { if(!c) return 0u; return (rt==0u)?1u:((rt==1u)?0x3f800000u:0xffffffffu); }\n"
+"inline uint bi_cr16(bool c, uint rt) { if(!c) return 0u; return (rt==0u)?1u:((rt==1u)?0x3c00u:0xffffu); }\n"
+"inline float bi_fmin(float a, float b, uint s) { if(isnan(a)) return b; if(isnan(b)) return a; return min(a,b); }\n"
+"inline float bi_fmax(float a, float b, uint s) { if(isnan(a)) return b; if(isnan(b)) return a; return max(a,b); }\n"
+"inline float bi_rnd(float v, uint rm) {\n"
+"  switch(rm) { case 0u: return rint(v); case 1u: return ceil(v); case 2u: return floor(v); case 3u: return trunc(v); default: return round(v); }\n"
+"}\n"
+"inline int bi_f2s(float v, uint rm) { if(isnan(v)) return 0; float r=bi_rnd(v,rm); if(r>=2147483648.0f) return 2147483647; if(r<=-2147483648.0f) return -2147483647-1; return int(r); }\n"
+"inline uint bi_f2u(float v, uint rm) { if(isnan(v)||v<=0.0f) return 0u; float r=bi_rnd(v,rm); if(r>=4294967296.0f) return 0xffffffffu; return uint(r); }\n"
+"inline uint bi_frexpe(float v, bool is_log, bool is_sqrt, bool neg_out) {\n"
+"  if (!isfinite(v) || v == 0.0f) return 0u;\n"
+"  int exp = 0; float m = frexp(v, exp); int e;\n"
+"  if (is_log) { e = (fabs(m) < 0.75f) ? (exp - 1) : exp; }\n"
+"  else if (is_sqrt) { int ei = exp - 1; int hf = (ei >= 0) ? (ei / 2) : -((-ei + 1) / 2); e = hf + 1; }\n"
+"  else { e = exp; }\n"
+"  return uint(neg_out ? -e : e);\n"
+"}\n"
+"inline float bi_frexpm(float v, bool is_log, bool is_sqrt) {\n"
+"  if (!isfinite(v) || v == 0.0f) return v;\n"
+"  int exp = 0; float m = frexp(v, exp);\n"
+"  if (is_log) return (fabs(m) < 0.75f) ? (m * 2.0f) : m;\n"
+"  if (is_sqrt) { int ei = exp - 1; return ((ei & 1) == 0) ? (m * 0.5f) : m; }\n"
+"  return m;\n"
+"}\n"
+"inline float bi_flogd(float v) {\n"
+"  if (isnan(v) || v < 0.0f) return NAN; if (v == 0.0f || isinf(v)) return INFINITY;\n"
+"  float a1 = bi_frexpm(v, true, false); float d = a1 - 1.0f;\n"
+"  return (fabs(d) < 1e-6f) ? 1.44269504f : (log2(a1) / d);\n"
+"}\n\n";
+
+bool mali_bifrost_get_metal_shader(MtkMaliState *s, unsigned as_nr,
+                                   uint64_t shader_va, const uint32_t rsd[16],
+                                   uint32_t rt0_reg_fmt,
+                                   uint32_t var_fmts_packed,
+                                   uint64_t *out_shader_key,
+                                   uint32_t *out_tex_mask,
+                                   uint8_t out_tex_samp[MALI_METAL_MAX_TEX])
+{
+    if (!s || !shader_va || !rsd || !mali_metal_is_available()) {
+        return false;
+    }
+    const BiShaderCacheEntry *sh = bi_get_shader(s, as_nr, shader_va);
+    if (!sh || sh->num_clauses == 0) {
+        return false;
+    }
+
+    uint32_t rsd15 = rsd[15];
+    uint32_t rsd9_atest = (rsd[9] >> 17) & 0x7fu;
+    uint64_t key = bi_compute_msl_key(sh, rsd15, rsd9_atest, rt0_reg_fmt, var_fmts_packed);
+
+    /* Fast lookup in translation cache */
+    int victim = 0;
+    uint64_t best_lru = UINT64_MAX;
+    for (int i = 0; i < BI_MSL_CACHE_SIZE; i++) {
+        if (g_msl_cache[i].valid && g_msl_cache[i].shader_key == key) {
+            g_msl_cache[i].lru = ++g_msl_lru;
+            if (!g_msl_cache[i].supported) {
+                return false;
+            }
+            if (out_shader_key) *out_shader_key = key;
+            if (out_tex_mask)   *out_tex_mask   = g_msl_cache[i].tex_mask;
+            if (out_tex_samp)   memcpy(out_tex_samp, g_msl_cache[i].tex_samp, MALI_METAL_MAX_TEX);
+            return true;
+        }
+        if (!g_msl_cache[i].valid) {
+            victim = i;
+            best_lru = 0;
+        } else if (g_msl_cache[i].lru < best_lru) {
+            best_lru = g_msl_cache[i].lru;
+            victim = i;
+        }
+    }
+
+    /* Check if shader uses any branch instructions */
+    bool has_branch = false;
+    for (uint32_t ci = 0; ci < sh->num_clauses; ci++) {
+        const BiDecodedClause *cl = &sh->clauses[ci];
+        for (unsigned ti = 0; ti < cl->num_tuples; ti++) {
+            uint32_t aop = cl->tuples[ti].add_bits;
+            if ((aop & 0x0f8000U) == 0x068000U ||
+                (aop & 0x0ff000U) == 0x06f000U ||
+                (aop & 0x0ffe3fU) == 0x06fe34U ||
+                (aop & 0x0ffe3fU) == 0x06fa34U ||
+                (aop & 0x0ffe3fU) == 0x06f83cU) {
+                has_branch = true;
+                break;
+            }
+        }
+    }
+
+    /* Emit body into temporary buffer first so we know exact tex_mask for function signature */
+    MslBuf body;
+    msl_init(&body);
+    uint32_t tex_mask = 0;
+    uint8_t tex_samp[MALI_METAL_MAX_TEX] = { 0 };
+    uint8_t tex_samp_set[MALI_METAL_MAX_TEX] = { 0 };
+    bool saw_blend = false;
+    bool ok = true;
+
+    /* RSD Message Preload 1 & 2 */
+    if (rsd15 != 0) {
+        uint16_t mps[2] = { (uint16_t)(rsd15 & 0xffffU), (uint16_t)(rsd15 >> 16) };
+        unsigned bases[2] = { 0, 4 };
+        for (int i = 0; i < 2 && ok; i++) {
+            unsigned type = mps[i] & 0xfU;
+            if (type == 1) {
+                unsigned vidx = (mps[i] >> 4) & 0x1fU;
+                unsigned rfmt = ((mps[i] >> 9) & 3U) == 1 ? MALI_REGFMT_F16 : MALI_REGFMT_F32;
+                unsigned vsz  = (mps[i] >> 11) & 3U;
+                ok = msl_emit_load_var(&body, bases[i], vidx, false, vsz, rfmt, var_fmts_packed);
+            } else if (type == 2) {
+                unsigned vidx = (mps[i] >> 4) & 7U;
+                unsigned tidx = (mps[i] >> 7) & 3U;
+                bool is_f16   = ((mps[i] >> 9) & 3U) == 1;
+                if (vidx >= MALI_METAL_MAX_VARS ||
+                    !msl_register_tex(&tex_mask, tex_samp, tex_samp_set, tidx, tidx)) {
+                    ok = false;
+                } else {
+                    char expr[96];
+                    snprintf(expr, sizeof(expr), "tex%u.sample(samp%u, in.v%u.xy)", tidx, tidx, vidx);
+                    msl_emit_pack_tex(&body, bases[i], is_f16, 0, 0xfU, expr);
+                }
+            }
+        }
+    }
+
+    if (ok && has_branch) {
+        msl_printf(&body, "  uint _ci = 0u; bool _done = false;\n");
+        msl_printf(&body, "  for (uint _st = 0u; _st < 256u && !_done; _st++) {\n");
+        msl_printf(&body, "    bool _br = false; uint _next_ci = _ci + 1u;\n");
+        msl_printf(&body, "    switch (_ci) {\n");
+    }
+
+    for (uint32_t ci = 0; ci < sh->num_clauses && ok; ci++) {
+        const BiDecodedClause *cl = &sh->clauses[ci];
+        if (has_branch) {
+            msl_printf(&body, "    case %uu: {\n", ci);
+        }
+        for (unsigned ti = 0; ti < cl->num_tuples && ok; ti++) {
+            const BiDecodedTuple *tup = &cl->tuples[ti];
+            if (!msl_emit_fma(&body, sh, cl, tup)) {
+                qemu_log_mask(LOG_UNIMP,
+                              "mali-metal: unsupported FMA op=0x%06x fau_kind=%u fau_idx=%u sh=0x%" PRIx64 "\n",
+                              tup->fma_bits, tup->fau_fast_kind, tup->fau_idx, shader_va);
+                ok = false;
+                break;
+            }
+            if (!msl_emit_add(&body, sh, cl, tup, rsd, rt0_reg_fmt, var_fmts_packed,
+                              &tex_mask, tex_samp, tex_samp_set, &saw_blend)) {
+                qemu_log_mask(LOG_UNIMP,
+                              "mali-metal: unsupported ADD op=0x%05x fau_kind=%u fau_idx=%u sh=0x%" PRIx64 "\n",
+                              tup->add_bits, tup->fau_fast_kind, tup->fau_idx, shader_va);
+                ok = false;
+                break;
+            }
+            if (tup->wb_fma_op != BI_OP_IDLE) {
+                msl_emit_wb(&body, tup->wb_fma_op, tup->wb_fma_reg, "fo");
+            }
+            if (tup->wb_add_op != BI_OP_IDLE) {
+                msl_emit_wb(&body, tup->wb_add_op, tup->wb_add_reg, "ao");
+            }
+            msl_printf(&body, "  t0 = fo; t1 = ao;\n");
+        }
+        if (has_branch) {
+            if (cl->flow_control == BI_FLOW_END) {
+                msl_printf(&body, "      if (!_br) _done = true;\n");
+            }
+            msl_printf(&body, "      break; }\n");
+        } else if (cl->flow_control == BI_FLOW_END) {
+            break;
+        }
+    }
+
+    if (ok && has_branch) {
+        msl_printf(&body, "    default: _done = true; break;\n    }\n");
+        msl_printf(&body, "    if (!_done) { _ci = _br ? _next_ci : (_ci + 1u); if (_ci >= %uu) _done = true; }\n  }\n",
+                   sh->num_clauses);
+    }
+
+    bool compiled = false;
+    if (ok && saw_blend && !body.oom) {
+        MslBuf full;
+        msl_init(&full);
+        msl_printf(&full, "%sfragment float4 mali_fs(MaliFragIn in [[stage_in]],\n"
+                          "                        constant MaliUniforms &u [[buffer(1)]]",
+                   kMslPrologue);
+        for (uint32_t t = 0; t < MALI_METAL_MAX_TEX; t++) {
+            if (tex_mask & (1u << t)) {
+                msl_printf(&full, ",\n                        texture2d<float> tex%u [[texture(%u)]]"
+                                  ",\n                        sampler samp%u [[sampler(%u)]]",
+                           t, t, t, t);
+            }
+        }
+        msl_printf(&full, ") {\n"
+                          "  uint r[64];\n"
+                          "  for (uint _i = 0u; _i <= %uu; _i++) r[_i] = 0u;\n"
+                          "  r[57] = u.prim_id; r[58] = 0u;\n"
+                          "  r[59] = (uint(in.pos.x) & 0xffffu) | ((uint(in.pos.y) & 0xffffu) << 16);\n"
+                          "  r[60] = u.coverage; r[61] = u.coverage; r[62] = 0u; r[63] = 0u;\n"
+                          "  uint t0 = 0u, t1 = 0u, fo = 0u, ao = 0u;\n"
+                          "  float4 _out = float4(0.0f); bool _wrote = false;\n"
+                          "%s"
+                          "  if (!_wrote) discard_fragment();\n"
+                          "  return _out;\n"
+                          "}\n",
+                   (sh->max_reg < 55u) ? sh->max_reg : 55u,
+                   body.buf);
+        if (!full.oom) {
+            compiled = mali_metal_compile_shader(key, full.buf);
+        }
+        msl_free(&full);
+    }
+    msl_free(&body);
+
+    g_msl_cache[victim].valid = true;
+    g_msl_cache[victim].supported = compiled;
+    g_msl_cache[victim].shader_key = key;
+    g_msl_cache[victim].tex_mask = tex_mask;
+    memcpy(g_msl_cache[victim].tex_samp, tex_samp, MALI_METAL_MAX_TEX);
+    g_msl_cache[victim].lru = ++g_msl_lru;
+
+    if (compiled) {
+        if (out_shader_key) *out_shader_key = key;
+        if (out_tex_mask)   *out_tex_mask   = tex_mask;
+        if (out_tex_samp)   memcpy(out_tex_samp, tex_samp, MALI_METAL_MAX_TEX);
+    }
+    return compiled;
+}
+
+#else
+
+bool mali_bifrost_get_metal_shader(MtkMaliState *s, unsigned as_nr,
+                                   uint64_t shader_va, const uint32_t rsd[16],
+                                   uint32_t rt0_reg_fmt,
+                                   uint32_t var_fmts_packed,
+                                   uint64_t *out_shader_key,
+                                   uint32_t *out_tex_mask,
+                                   uint8_t out_tex_samp[MALI_METAL_MAX_TEX])
+{
+    (void)s; (void)as_nr; (void)shader_va; (void)rsd;
+    (void)rt0_reg_fmt; (void)var_fmts_packed;
+    (void)out_shader_key; (void)out_tex_mask; (void)out_tex_samp;
+    return false;
+}
+
+#endif /* __APPLE__ */

@@ -20,6 +20,13 @@
 #include "mt6768_mali_gpu.h"
 #include <math.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#endif
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 /* Safety limits to prevent malformed guest descriptors from hanging QEMU */
 #define MALI_MAX_FB_DIM         4096u
@@ -171,8 +178,14 @@ static inline uint32_t extract_bits(uint32_t word, uint32_t lo, uint32_t hi)
     return (word >> lo) & ((1u << w) - 1u);
 }
 
-static uint16_t f32_to_f16(float f)
+static inline uint16_t f32_to_f16(float f)
 {
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 hf = (__fp16)f;
+    uint16_t h;
+    memcpy(&h, &hf, sizeof(h));
+    return h;
+#else
     uint32_t x = f32_to_u32(f);
     uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
     int32_t exp = (int32_t)((x >> 23) & 0xffu) - 127 + 15;
@@ -213,10 +226,16 @@ static uint16_t f32_to_f16(float f)
         }
     }
     return sign | (uint16_t)((exp << 10) | (mant >> 13));
+#endif
 }
 
-static float f16_to_f32(uint16_t h)
+static inline float f16_to_f32(uint16_t h)
 {
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 hf;
+    memcpy(&hf, &h, sizeof(hf));
+    return (float)hf;
+#else
     uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
     uint32_t exp = (h >> 10) & 0x1fu;
     uint32_t mant = h & 0x3ffu;
@@ -238,6 +257,7 @@ static float f16_to_f32(uint16_t h)
         return u32_to_f32(sign | 0x7f800000u | (mant << 13));
     }
     return u32_to_f32(sign | ((exp + 127 - 15) << 23) | (mant << 13));
+#endif
 }
 
 static inline float clampf_01(float x)
@@ -1299,14 +1319,61 @@ static void populate_vertex(MtkMaliState *s, unsigned as_nr,
 }
 
 /* =========================================================================
- * Multi-Threaded Scanline Rasterizer Worker Pool (Portable POSIX pthreads)
+ * Multi-Threaded Scanline Rasterizer Worker Pool (P-Core Aware POSIX pthreads)
  * ========================================================================= */
-#define MALI_RASTER_BG_WORKERS  15u /* + calling thread = up to 16 host cores (M3 Max!) */
+#define MALI_RASTER_BG_WORKERS  10u /* + calling thread = up to 11 P-cores (leaves headroom for HVF + Cocoa) */
+
+/* Persistent scratch buffers reused across passes (avoids 4.6MB mmap/munmap per pass!) */
+static uint32_t *g_rt_scratch[MALI_MAX_RTS];
+static size_t    g_rt_scratch_cap[MALI_MAX_RTS];
+static uint8_t  *g_dirty_scratch[MALI_MAX_RTS];
+static size_t    g_dirty_scratch_cap[MALI_MAX_RTS];
+static float    *g_depth_scratch;
+static size_t    g_depth_scratch_cap;
+
+static uint32_t *mali_acquire_rt_buf(uint32_t rt, size_t pixels)
+{
+    if (g_rt_scratch_cap[rt] < pixels) {
+        free(g_rt_scratch[rt]);
+        g_rt_scratch[rt] = NULL;
+        size_t bytes = pixels * sizeof(uint32_t);
+        size_t aligned = (bytes + 16383u) & ~(size_t)16383u;
+        void *p = NULL;
+        if (posix_memalign(&p, 16384u, aligned) != 0 || !p) {
+            p = malloc(aligned);
+        }
+        g_rt_scratch[rt] = (uint32_t *)p;
+        g_rt_scratch_cap[rt] = p ? (aligned / sizeof(uint32_t)) : 0;
+    }
+    return g_rt_scratch[rt];
+}
+
+static uint8_t *mali_acquire_dirty_buf(uint32_t rt, size_t tiles)
+{
+    if (g_dirty_scratch_cap[rt] < tiles) {
+        g_free(g_dirty_scratch[rt]);
+        g_dirty_scratch[rt] = g_new(uint8_t, tiles);
+        g_dirty_scratch_cap[rt] = tiles;
+    }
+    memset(g_dirty_scratch[rt], 0, tiles);
+    return g_dirty_scratch[rt];
+}
+
+static float *mali_acquire_depth_buf(size_t pixels)
+{
+    if (g_depth_scratch_cap < pixels) {
+        g_free(g_depth_scratch);
+        g_depth_scratch = g_new(float, pixels);
+        g_depth_scratch_cap = pixels;
+    }
+    return g_depth_scratch;
+}
 
 typedef struct {
     const MaliDrawCtx      *base_ctx;
     const uint32_t         *f_rsd;
     uint64_t                frag_shader_va;
+    const void             *frag_sh_handle;
     const MaliCachedVertex *v0;
     const MaliCachedVertex *v1;
     const MaliCachedVertex *v2;
@@ -1436,7 +1503,11 @@ static void rasterize_scanline(MaliDrawCtx *fctx, const MaliRasterJob *job,
                 fctx->out_rt_written[r] = false;
             }
 
-            mali_bifrost_run_shader(fctx, job->frag_shader_va, true, job->f_rsd);
+            if (job->frag_sh_handle) {
+                mali_bifrost_run_shader_handle(fctx, job->frag_sh_handle, true, job->f_rsd);
+            } else {
+                mali_bifrost_run_shader(fctx, job->frag_shader_va, true, job->f_rsd);
+            }
             (*frags_out)++;
 
             if (!fctx->discarded) {
@@ -1470,15 +1541,19 @@ static void mali_raster_run_job_rows(MaliRasterJob *job)
     MaliDrawCtx local_ctx = *job->base_ctx;
     uint64_t local_frags = 0;
     uint32_t local_dirty_mask = 0;
+    const uint32_t chunk = (job->num_rows >= 64u) ? 4u : 2u;
 
     for (;;) {
-        uint32_t row_idx = __atomic_fetch_add(&job->next_row, 1u,
-                                              __ATOMIC_RELAXED);
-        if (row_idx >= job->num_rows) {
+        uint32_t start_row = __atomic_fetch_add(&job->next_row, chunk,
+                                                __ATOMIC_RELAXED);
+        if (start_row >= job->num_rows) {
             break;
         }
-        rasterize_scanline(&local_ctx, job, row_idx,
-                           &local_frags, &local_dirty_mask);
+        uint32_t end_row = MIN(start_row + chunk, job->num_rows);
+        for (uint32_t row_idx = start_row; row_idx < end_row; row_idx++) {
+            rasterize_scanline(&local_ctx, job, row_idx,
+                               &local_frags, &local_dirty_mask);
+        }
     }
 
     if (local_frags) {
@@ -1494,6 +1569,9 @@ static void *mali_raster_worker_fn(void *arg)
 {
     (void)arg;
     rcu_register_thread();
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 
     uint64_t seen_gen = 0;
     pthread_mutex_lock(&g_raster_pool.lock);
@@ -1543,6 +1621,19 @@ void mali_raster_shutdown_pool(void)
     g_raster_pool.initialized = false;
     g_raster_pool.shutdown = false;
     pthread_mutex_unlock(&g_raster_pool.lock);
+
+    for (uint32_t r = 0; r < MALI_MAX_RTS; r++) {
+        free(g_rt_scratch[r]);
+        g_rt_scratch[r] = NULL;
+        g_rt_scratch_cap[r] = 0;
+        g_free(g_dirty_scratch[r]);
+        g_dirty_scratch[r] = NULL;
+        g_dirty_scratch_cap[r] = 0;
+    }
+    g_free(g_depth_scratch);
+    g_depth_scratch = NULL;
+    g_depth_scratch_cap = 0;
+    mali_metal_shutdown();
 }
 
 static void mali_raster_pool_init_locked(void)
@@ -1554,6 +1645,15 @@ static void mali_raster_pool_init_locked(void)
     g_raster_pool.shutdown = false;
 
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef __APPLE__
+    /* Use ONLY Apple Silicon Performance cores so slow E-cores never stall barriers */
+    int pcores = 0;
+    size_t plen = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &plen, NULL, 0) == 0 &&
+        pcores > 1) {
+        ncpu = (pcores > 2) ? (pcores - 1) : pcores;
+    }
+#endif
     uint32_t want = MALI_RASTER_BG_WORKERS;
     if (ncpu <= 1) {
         want = 0;
@@ -1708,6 +1808,7 @@ static uint64_t rasterize_triangle(MaliDrawCtx *fctx,
     job.base_ctx       = fctx;
     job.f_rsd          = f_rsd;
     job.frag_shader_va = frag_shader_va;
+    job.frag_sh_handle = mali_bifrost_get_shader_handle(fctx->mali, fctx->as_nr, frag_shader_va);
     job.v0             = v0;
     job.v1             = v1;
     job.v2             = v2;
@@ -1799,6 +1900,20 @@ static uint32_t g_frame_sh_log_count;
  * upload linear textures into AFBC/TILED_U (e.g. 1600x1600 Wallpaper, One UI
  * icons, text surfaces) and Pre-Frame 0/1 (mode=2 Intersect) to reload tiles!
  */
+/* Forward declaration for Metal fast-path used by Pre-Frame/Post-Frame & Draws */
+static uint64_t g_fb_depth, g_fb_blend, g_fb_shader, g_fb_tex, g_fb_metal_ok, g_fb_preframe;
+static bool mali_try_metal_draw(MaliMetalPass *mpass, MaliDrawCtx *fctx,
+                                const uint32_t f_rsd[16], uint64_t frag_shader_va,
+                                uint32_t draw_mode, uint32_t dcd_flags,
+                                bool last_provoking, uint32_t frag_var_count,
+                                const MaliAttrDesc var_descs[MALI_MAX_VARYINGS],
+                                const bool var_desc_ok[MALI_MAX_VARYINGS],
+                                MaliCachedVertex **vptrs, uint32_t idx_count,
+                                int clip_x0, int clip_y0, int clip_x1, int clip_y1,
+                                uint32_t sample_mask, bool rt_dirty[MALI_MAX_RTS],
+                                uint8_t *rt_dirty_tiles[MALI_MAX_RTS],
+                                uint32_t tiles_x, uint32_t *out_tris);
+
 static void exec_frame_shader_dcd(MtkMaliState *s, unsigned as_nr,
                                   const MaliFbdInfo *fbd,
                                   uint32_t slot, uint32_t mode,
@@ -1809,7 +1924,8 @@ static void exec_frame_shader_dcd(MtkMaliState *s, unsigned as_nr,
                                   bool rt_dirty[MALI_MAX_RTS],
                                   uint8_t *rt_dirty_tiles[MALI_MAX_RTS],
                                   uint32_t tiles_x,
-                                  uint32_t draw_count)
+                                  uint32_t draw_count,
+                                  MaliMetalPass *mpass)
 {
     if (!fbd->frame_shader_dcds || mode == 0u || slot > 2u) {
         return;
@@ -2029,18 +2145,39 @@ static void exec_frame_shader_dcd(MtkMaliState *s, unsigned as_nr,
     uint8_t **dirty_tiles_arg = (mode == 2u) ? NULL : rt_dirty_tiles;
 
     uint64_t frags = 0;
-    frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
-                                &quad[0], &quad[1], &quad[2], &quad[0],
-                                0u, fs_flags, frag_var_count,
-                                clip_x0, clip_y0, clip_x1, clip_y1,
-                                sample_mask, false, MALI_FUNC_ALWAYS, false,
-                                NULL, rt_dirty, dirty_tiles_arg, tiles_x);
-    frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
-                                &quad[2], &quad[1], &quad[3], &quad[1],
-                                1u, fs_flags, frag_var_count,
-                                clip_x0, clip_y0, clip_x1, clip_y1,
-                                sample_mask, false, MALI_FUNC_ALWAYS, false,
-                                NULL, rt_dirty, dirty_tiles_arg, tiles_x);
+    bool ran_metal = false;
+    if (mpass && rt_count == 1u) {
+        MaliCachedVertex *qv[4] = { &quad[0], &quad[1], &quad[2], &quad[3] };
+        uint32_t dummy_tris = 0;
+        ran_metal = mali_try_metal_draw(mpass, &fctx, f_rsd, frag_shader_va,
+                                        MALI_DRAW_TRIANGLE_STRIP, fs_flags,
+                                        false, frag_var_count,
+                                        var_descs, var_desc_ok, qv, 4u,
+                                        clip_x0, clip_y0, clip_x1, clip_y1,
+                                        sample_mask, rt_dirty, dirty_tiles_arg,
+                                        tiles_x, &dummy_tris);
+    }
+    if (!ran_metal) {
+        if (mpass) {
+            g_fb_preframe++;
+            mali_metal_pass_flush(mpass);
+        }
+        frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
+                                    &quad[0], &quad[1], &quad[2], &quad[0],
+                                    0u, fs_flags, frag_var_count,
+                                    clip_x0, clip_y0, clip_x1, clip_y1,
+                                    sample_mask, false, MALI_FUNC_ALWAYS, false,
+                                    NULL, rt_dirty, dirty_tiles_arg, tiles_x);
+        frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
+                                    &quad[2], &quad[1], &quad[3], &quad[1],
+                                    1u, fs_flags, frag_var_count,
+                                    clip_x0, clip_y0, clip_x1, clip_y1,
+                                    sample_mask, false, MALI_FUNC_ALWAYS, false,
+                                    NULL, rt_dirty, dirty_tiles_arg, tiles_x);
+        if (mpass) {
+            mali_metal_pass_notify_cpu_write(mpass);
+        }
+    }
 
     if (g_frame_sh_log_count < 25u && (fb_w >= 120u || fb_h >= 120u)) {
         g_frame_sh_log_count++;
@@ -2060,6 +2197,290 @@ static void exec_frame_shader_dcd(MtkMaliState *s, unsigned as_nr,
                       frag_shader_va, pos_va, pos_valid ? 1u : 0u,
                       fctx.texture_count, frag_var_count, frags, nonblack);
     }
+}
+
+/* =========================================================================
+ * Apple Metal Fast-Path Draw Helper
+ * ========================================================================= */
+static MaliMetalVertex *g_metal_vtx_scratch;
+static size_t           g_metal_vtx_scratch_cap;
+
+static MaliMetalVertex *mali_acquire_metal_vtx(size_t count)
+{
+    if (g_metal_vtx_scratch_cap < count) {
+        g_free(g_metal_vtx_scratch);
+        size_t ncap = MAX(count, (size_t)1024u);
+        g_metal_vtx_scratch = g_new(MaliMetalVertex, ncap);
+        g_metal_vtx_scratch_cap = ncap;
+    }
+    return g_metal_vtx_scratch;
+}
+
+static inline void mali_fill_metal_vtx(MaliMetalVertex *mv,
+                                       const MaliCachedVertex *cv,
+                                       uint32_t var_cnt)
+{
+    memcpy(mv->pos, cv->pos, sizeof(float) * 4u);
+    for (uint32_t k = 0; k < var_cnt && k < MALI_METAL_MAX_VARS; k++) {
+        memcpy(mv->var[k], cv->var_f[k], sizeof(float) * 4u);
+        memcpy(mv->var_u[k], cv->var_u[k], sizeof(uint32_t) * 4u);
+    }
+    for (uint32_t k = var_cnt; k < MALI_METAL_MAX_VARS; k++) {
+        mv->var[k][0] = 0.0f; mv->var[k][1] = 0.0f;
+        mv->var[k][2] = 0.0f; mv->var[k][3] = 0.0f;
+        mv->var_u[k][0] = 0; mv->var_u[k][1] = 0;
+        mv->var_u[k][2] = 0; mv->var_u[k][3] = 0;
+    }
+}
+
+static bool mali_metal_push_tri(const MaliCachedVertex *v0,
+                                const MaliCachedVertex *v1,
+                                const MaliCachedVertex *v2,
+                                const MaliCachedVertex *vp,
+                                uint32_t dcd_flags, uint32_t var_cnt,
+                                MaliMetalVertex *out, uint32_t *out_n,
+                                int32_t *bb_x0, int32_t *bb_y0,
+                                int32_t *bb_x1, int32_t *bb_y1)
+{
+    if (!v0 || !v1 || !v2) {
+        return false;
+    }
+    float x0 = v0->pos[0], y0 = v0->pos[1];
+    float x1 = v1->pos[0], y1 = v1->pos[1];
+    float x2 = v2->pos[0], y2 = v2->pos[1];
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) ||
+        !isfinite(x2) || !isfinite(y2)) {
+        return false;
+    }
+    float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (fabsf(area) < 1e-6f) {
+        return false;
+    }
+    bool front_ccw  = ((dcd_flags >> 5) & 1u) != 0;
+    bool cull_front = ((dcd_flags >> 6) & 1u) != 0;
+    bool cull_back  = ((dcd_flags >> 7) & 1u) != 0;
+    bool is_ccw     = (area > 0.0f);
+    bool is_front   = (is_ccw == front_ccw);
+    if ((is_front && cull_front) || (!is_front && cull_back)) {
+        return false;
+    }
+
+    /* Rotate triangle so Metal's [[flat]] provoking vertex (vertex 0) == vp! */
+    const MaliCachedVertex *o0 = v0, *o1 = v1, *o2 = v2;
+    if (vp == v1) {
+        o0 = v1; o1 = v2; o2 = v0;
+    } else if (vp == v2) {
+        o0 = v2; o1 = v0; o2 = v1;
+    }
+
+    uint32_t idx = *out_n;
+    mali_fill_metal_vtx(&out[idx],     o0, var_cnt);
+    mali_fill_metal_vtx(&out[idx + 1], o1, var_cnt);
+    mali_fill_metal_vtx(&out[idx + 2], o2, var_cnt);
+    if (vp && vp != o0) {
+        for (uint32_t k = 0; k < var_cnt && k < MALI_METAL_MAX_VARS; k++) {
+            memcpy(out[idx].var_u[k], vp->var_u[k], sizeof(uint32_t) * 4u);
+        }
+    }
+    *out_n = idx + 3u;
+
+    int32_t tmin_x = (int32_t)floorf(fminf(x0, fminf(x1, x2)));
+    int32_t tmax_x = (int32_t)ceilf(fmaxf(x0, fmaxf(x1, x2)));
+    int32_t tmin_y = (int32_t)floorf(fminf(y0, fminf(y1, y2)));
+    int32_t tmax_y = (int32_t)ceilf(fmaxf(y0, fmaxf(y1, y2)));
+    if (tmin_x < *bb_x0) *bb_x0 = tmin_x;
+    if (tmin_y < *bb_y0) *bb_y0 = tmin_y;
+    if (tmax_x > *bb_x1) *bb_x1 = tmax_x;
+    if (tmax_y > *bb_y1) *bb_y1 = tmax_y;
+    return true;
+}
+
+static bool mali_try_metal_draw(MaliMetalPass *mpass, MaliDrawCtx *fctx,
+                                const uint32_t f_rsd[16], uint64_t frag_shader_va,
+                                uint32_t draw_mode, uint32_t dcd_flags,
+                                bool last_provoking, uint32_t frag_var_count,
+                                const MaliAttrDesc var_descs[MALI_MAX_VARYINGS],
+                                const bool var_desc_ok[MALI_MAX_VARYINGS],
+                                MaliCachedVertex **vptrs, uint32_t idx_count,
+                                int clip_x0, int clip_y0, int clip_x1, int clip_y1,
+                                uint32_t sample_mask, bool rt_dirty[MALI_MAX_RTS],
+                                uint8_t *rt_dirty_tiles[MALI_MAX_RTS],
+                                uint32_t tiles_x, uint32_t *out_tris)
+{
+    if (!mpass || frag_var_count > MALI_METAL_MAX_VARS || idx_count < 3u) {
+        return false;
+    }
+
+    const uint32_t *bw = fctx->blend_descs[0];
+    MaliMetalBlendDesc mbd;
+    memset(&mbd, 0, sizeof(mbd));
+    mbd.enable       = (uint8_t)((bw[0] >> 9) & 1u);
+    mbd.srgb         = (uint8_t)((bw[0] >> 10) & 1u);
+    mbd.alpha_to_one = (uint8_t)((bw[0] >> 8) & 1u);
+    mbd.constant     = (float)((bw[0] >> 16) & 0xffffu) / 65535.0f;
+    mbd.rgb_func     = (uint16_t)(bw[1] & 0xfffu);
+    mbd.alpha_func   = (uint16_t)((bw[1] >> 12) & 0xfffu);
+    mbd.color_mask   = (uint8_t)((bw[1] >> 28) & 0xfu);
+    mbd.mode         = (uint8_t)(bw[2] & 0x3u);
+    /* Mode 3 = Blend Off (no color write); with !use_depth it is a pure no-op */
+    if (mbd.mode == 3u) {
+        g_fb_metal_ok++;
+        return true;
+    }
+    if (!mali_metal_can_blend(&mbd)) {
+        g_fb_blend++;
+        return false;
+    }
+
+    uint32_t rt0_reg_fmt = (bw[3] >> 24) & 7u;
+    uint32_t var_fmts_packed = 0;
+    for (uint32_t k = 0; k < frag_var_count && k < MALI_METAL_MAX_VARS; k++) {
+        uint32_t rf = var_desc_ok[k]
+                    ? infer_regfmt_from_pixel_fmt(var_descs[k].pixel_fmt, true)
+                    : MALI_REGFMT_F32;
+        var_fmts_packed |= ((rf & 3u) << (k * 2u));
+    }
+
+    uint64_t sh_key = 0;
+    uint32_t tex_mask = 0;
+    uint8_t tex_samp[MALI_METAL_MAX_TEX] = { 0 };
+    if (!mali_bifrost_get_metal_shader(fctx->mali, fctx->as_nr, frag_shader_va,
+                                       f_rsd, rt0_reg_fmt, var_fmts_packed,
+                                       &sh_key, &tex_mask, tex_samp)) {
+        g_fb_shader++;
+        return false;
+    }
+
+    MaliMetalDraw md;
+    memset(&md, 0, sizeof(md));
+    md.shader_key = sh_key;
+    md.blend      = mbd;
+    md.clip_x0    = clip_x0;
+    md.clip_y0    = clip_y0;
+    md.clip_x1    = clip_x1;
+    md.clip_y1    = clip_y1;
+    md.tex_mask   = tex_mask;
+
+    MaliMetalUniforms uni;
+    memset(&uni, 0, sizeof(uni));
+    if (fctx->push_u_ptr) {
+        uint32_t n64 = MIN(fctx->push_u_len, 128u);
+        for (uint32_t i = 0; i < n64; i++) {
+            uni.push_u[i * 2u]      = (uint32_t)fctx->push_u_ptr[i];
+            uni.push_u[i * 2u + 1u] = (uint32_t)(fctx->push_u_ptr[i] >> 32);
+        }
+    }
+    uni.fb_w     = fctx->fb_width;
+    uni.fb_h     = fctx->fb_height;
+    uni.prim_id  = 0;
+    uni.coverage = sample_mask ? sample_mask : 0xffffu;
+
+    for (uint32_t t = 0; t < MALI_METAL_MAX_TEX; t++) {
+        if (tex_mask & (1u << t)) {
+            if (!mali_mem_export_tex2d(fctx, t, tex_samp[t], &md.tex[t])) {
+                g_fb_tex++;
+                return false;
+            }
+            uni.tex_dims[t][0] = (float)md.tex[t].width;
+            uni.tex_dims[t][1] = (float)md.tex[t].height;
+            uni.tex_dims[t][2] = 1.0f / (float)md.tex[t].width;
+            uni.tex_dims[t][3] = 1.0f / (float)md.tex[t].height;
+        }
+    }
+
+    size_t max_verts = 0;
+    switch (draw_mode) {
+    case MALI_DRAW_TRIANGLES:      max_verts = (size_t)(idx_count / 3u) * 3u; break;
+    case MALI_DRAW_TRIANGLE_STRIP: max_verts = (size_t)(idx_count - 2u) * 3u; break;
+    case MALI_DRAW_TRIANGLE_FAN:
+    case MALI_DRAW_POLYGON:        max_verts = (size_t)(idx_count - 2u) * 3u; break;
+    case MALI_DRAW_QUADS:          max_verts = (size_t)(idx_count / 4u) * 6u; break;
+    default: return false;
+    }
+    if (max_verts == 0) {
+        return true;
+    }
+
+    MaliMetalVertex *mverts = mali_acquire_metal_vtx(max_verts);
+    uint32_t vcnt = 0;
+    int32_t bb_x0 = INT32_MAX, bb_y0 = INT32_MAX, bb_x1 = INT32_MIN, bb_y1 = INT32_MIN;
+
+    switch (draw_mode) {
+    case MALI_DRAW_TRIANGLES:
+        for (uint32_t i = 0; i + 2u < idx_count; i += 3u) {
+            const MaliCachedVertex *vp = last_provoking ? vptrs[i + 2u] : vptrs[i];
+            mali_metal_push_tri(vptrs[i], vptrs[i + 1u], vptrs[i + 2u], vp,
+                                dcd_flags, frag_var_count, mverts, &vcnt,
+                                &bb_x0, &bb_y0, &bb_x1, &bb_y1);
+        }
+        break;
+    case MALI_DRAW_TRIANGLE_STRIP:
+        for (uint32_t i = 0; i + 2u < idx_count; i++) {
+            const MaliCachedVertex *a = (i & 1u) ? vptrs[i + 1u] : vptrs[i];
+            const MaliCachedVertex *b = (i & 1u) ? vptrs[i] : vptrs[i + 1u];
+            const MaliCachedVertex *c = vptrs[i + 2u];
+            const MaliCachedVertex *vp = last_provoking ? vptrs[i + 2u] : vptrs[i];
+            mali_metal_push_tri(a, b, c, vp, dcd_flags, frag_var_count, mverts, &vcnt,
+                                &bb_x0, &bb_y0, &bb_x1, &bb_y1);
+        }
+        break;
+    case MALI_DRAW_TRIANGLE_FAN:
+    case MALI_DRAW_POLYGON:
+        for (uint32_t i = 1u; i + 1u < idx_count; i++) {
+            const MaliCachedVertex *vp = last_provoking ? vptrs[i + 1u] : vptrs[i];
+            mali_metal_push_tri(vptrs[0], vptrs[i], vptrs[i + 1u], vp,
+                                dcd_flags, frag_var_count, mverts, &vcnt,
+                                &bb_x0, &bb_y0, &bb_x1, &bb_y1);
+        }
+        break;
+    case MALI_DRAW_QUADS:
+        for (uint32_t i = 0; i + 3u < idx_count; i += 4u) {
+            const MaliCachedVertex *vp = last_provoking ? vptrs[i + 3u] : vptrs[i];
+            mali_metal_push_tri(vptrs[i], vptrs[i + 1u], vptrs[i + 2u], vp,
+                                dcd_flags, frag_var_count, mverts, &vcnt,
+                                &bb_x0, &bb_y0, &bb_x1, &bb_y1);
+            mali_metal_push_tri(vptrs[i], vptrs[i + 2u], vptrs[i + 3u], vp,
+                                dcd_flags, frag_var_count, mverts, &vcnt,
+                                &bb_x0, &bb_y0, &bb_x1, &bb_y1);
+        }
+        break;
+    default:
+        return false;
+    }
+
+    if (vcnt == 0) {
+        return true;
+    }
+
+    md.verts      = mverts;
+    md.vert_count = vcnt;
+    md.uniforms   = &uni;
+
+    if (!mali_metal_pass_draw(mpass, &md)) {
+        return false;
+    }
+
+    g_fb_metal_ok++;
+    rt_dirty[0] = true;
+    *out_tris += vcnt / 3u;
+
+    if (rt_dirty_tiles && rt_dirty_tiles[0] && bb_x0 <= bb_x1 && bb_y0 <= bb_y1) {
+        int32_t cx0 = MAX(clip_x0, bb_x0);
+        int32_t cy0 = MAX(clip_y0, bb_y0);
+        int32_t cx1 = MIN(clip_x1, bb_x1);
+        int32_t cy1 = MIN(clip_y1, bb_y1);
+        if (cx0 <= cx1 && cy0 <= cy1) {
+            uint32_t tx0 = (uint32_t)cx0 >> 4;
+            uint32_t tx1 = (uint32_t)cx1 >> 4;
+            uint32_t ty0 = (uint32_t)cy0 >> 4;
+            uint32_t ty1 = (uint32_t)cy1 >> 4;
+            for (uint32_t ty = ty0; ty <= ty1; ty++) {
+                memset(rt_dirty_tiles[0] + (size_t)ty * tiles_x + tx0,
+                       1, (size_t)(tx1 - tx0 + 1u));
+            }
+        }
+    }
+    return true;
 }
 
 /* =========================================================================
@@ -2103,31 +2524,58 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
     float pass_v[3][4] = { { 0.0f } };
     bool pass_v_set = false;
 
-    /* Invalidate cached texture/descriptor tiles & TLS shaders so CPU uploads and AS switches are visible */
+    /* Invalidate cached texture/descriptor tiles & TLS shader gen so CPU uploads
+     * and ring-buffer shader VA reuse are always detected (global decoded shader
+     * cache stays warm via 16-byte binary signature match!). */
     mali_mem_invalidate_caches();
     mali_bifrost_invalidate_shaders();
 
-    /* Allocate & initialize active RT working buffers */
+    /* Acquire persistent RT working buffers (zero mmap/munmap page faults per pass!) */
     for (uint32_t rt = 0; rt < rt_count; rt++) {
         if (!rtds[rt].write_enable && rt != 0) {
             continue;
         }
-        rt_rgba[rt] = g_new0(uint32_t, fb_pixels);
+        rt_rgba[rt] = mali_acquire_rt_buf(rt, fb_pixels);
         if (!rtds[rt].clean_tile_write) {
-            rt_dirty_tiles[rt] = g_new0(uint8_t, (size_t)tiles_x * tiles_y);
+            rt_dirty_tiles[rt] = mali_acquire_dirty_buf(rt, (size_t)tiles_x * tiles_y);
         }
 
         if (fbd->pre_frame0 != 0 && !fbd->frame_shader_dcds) {
             /* Fallback reload when pre_frame0 is set without a Frame Shader DCD */
+            if (bx0 > 0 || by0 > 0 || bx1 + 1u < fb_w || by1 + 1u < fb_h) {
+                memset(rt_rgba[rt], 0, fb_pixels * 4u);
+            }
             mali_mem_rt_load(s, as_nr, &rtds[rt], fb_w, fb_h,
                              bx0, by0, bx1, by1, rt_rgba[rt]);
         } else {
             /* Clear over bounding rectangle before Pre-Frame shaders & queued draws */
             uint32_t clr = rtds[rt].clear_rgba8;
-            for (uint32_t y = by0; y <= by1; y++) {
-                uint32_t *row = rt_rgba[rt] + (size_t)y * fb_w;
-                for (uint32_t x = bx0; x <= bx1; x++) {
-                    row[x] = clr;
+            uint32_t span = bx1 - bx0 + 1u;
+            if (clr == 0u) {
+                if (bx0 == 0u && span == fb_w) {
+                    memset(rt_rgba[rt] + (size_t)by0 * fb_w, 0,
+                           (size_t)(by1 - by0 + 1u) * fb_w * 4u);
+                } else {
+                    for (uint32_t y = by0; y <= by1; y++) {
+                        memset(rt_rgba[rt] + (size_t)y * fb_w + bx0, 0,
+                               (size_t)span * 4u);
+                    }
+                }
+            } else {
+#ifdef __aarch64__
+                uint32x4_t vclr = vdupq_n_u32(clr);
+#endif
+                for (uint32_t y = by0; y <= by1; y++) {
+                    uint32_t *row = rt_rgba[rt] + (size_t)y * fb_w + bx0;
+                    uint32_t x = 0;
+#ifdef __aarch64__
+                    for (; x + 4u <= span; x += 4u) {
+                        vst1q_u32(row + x, vclr);
+                    }
+#endif
+                    for (; x < span; x++) {
+                        row[x] = clr;
+                    }
                 }
             }
             if (rtds[rt].clean_tile_write) {
@@ -2136,19 +2584,26 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
         }
     }
 
+    /* Begin batched Apple Metal render pass for single-RT passes (covers Pre-Frame + Draws + Post-Frame) */
+    MaliMetalPass *mpass = NULL;
+    if (rt_count == 1u && rt_rgba[0] != NULL && mali_metal_is_available() &&
+        (draw_count > 0u || (fbd->frame_shader_dcds && (fbd->pre_frame0 || fbd->pre_frame1 || fbd->post_frame)))) {
+        mpass = mali_metal_pass_begin(rt_rgba[0], fb_w, fb_h);
+    }
+
     /* Execute Bifrost v7 Pre-Frame 0 & Pre-Frame 1 shaders (texture upload / tile reload) */
     if (fbd->frame_shader_dcds) {
         if (fbd->pre_frame0 != 0) {
             exec_frame_shader_dcd(s, as_nr, fbd, 0u, fbd->pre_frame0,
                                   bx0, by0, bx1, by1, rt_count,
                                   rt_rgba, rt_dirty, rt_dirty_tiles, tiles_x,
-                                  draw_count);
+                                  draw_count, mpass);
         }
         if (fbd->pre_frame1 != 0) {
             exec_frame_shader_dcd(s, as_nr, fbd, 1u, fbd->pre_frame1,
                                   bx0, by0, bx1, by1, rt_count,
                                   rt_rgba, rt_dirty, rt_dirty_tiles, tiles_x,
-                                  draw_count);
+                                  draw_count, mpass);
         }
     }
 
@@ -2416,11 +2871,14 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
                                (depth_write || (depth_func != MALI_FUNC_ALWAYS &&
                                                 depth_func != MALI_FUNC_NEVER));
         if (use_depth && !depth_buf) {
-            depth_buf = g_new(float, fb_pixels);
+            depth_buf = mali_acquire_depth_buf(fb_pixels);
             float z_init = (depth_func == MALI_FUNC_GREATER ||
                             depth_func == MALI_FUNC_GEQUAL) ? 0.0f : 1.0f;
-            for (size_t i = 0; i < fb_pixels; i++) {
-                depth_buf[i] = z_init;
+            for (uint32_t y = by0; y <= by1; y++) {
+                float *drow = depth_buf + (size_t)y * fb_w;
+                for (uint32_t x = bx0; x <= bx1; x++) {
+                    drow[x] = z_init;
+                }
             }
         }
 
@@ -2452,96 +2910,117 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
                 pass_v_set = true;
             }
 
-            /* Primitive Assembly & Rasterization */
-            switch (d->draw_mode) {
-            case MALI_DRAW_TRIANGLES:
-                for (uint32_t i = 0; i + 2u < idx_count; i += 3u) {
-                    const MaliCachedVertex *vp = last_provoking ? vptrs[i + 2u] : vptrs[i];
-                    pass_tris++;
-                    pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
-                                                     vptrs[i], vptrs[i + 1u],
-                                                     vptrs[i + 2u], vp,
-                                                     i / 3u, d->dcd_flags,
-                                                     frag_var_count,
-                                                     clip_x0, clip_y0,
-                                                     clip_x1, clip_y1,
-                                                     sample_mask, use_depth,
-                                                     depth_func, depth_write,
-                                                     depth_buf, rt_dirty,
-                                                     rt_dirty_tiles, tiles_x);
+            /* Primitive Assembly & Rasterization (Apple Metal fast-path -> CPU fallback) */
+            bool ran_metal = false;
+            if (mpass && use_depth) {
+                g_fb_depth++;
+            } else if (mpass) {
+                ran_metal = mali_try_metal_draw(mpass, &fctx, f_rsd, frag_shader_va,
+                                                d->draw_mode, d->dcd_flags,
+                                                last_provoking, frag_var_count,
+                                                var_descs, var_desc_ok,
+                                                vptrs, idx_count,
+                                                clip_x0, clip_y0, clip_x1, clip_y1,
+                                                sample_mask, rt_dirty,
+                                                rt_dirty_tiles, tiles_x, &pass_tris);
+            }
+            if (!ran_metal) {
+                if (mpass) {
+                    mali_metal_pass_flush(mpass);
                 }
-                break;
+                switch (d->draw_mode) {
+                case MALI_DRAW_TRIANGLES:
+                    for (uint32_t i = 0; i + 2u < idx_count; i += 3u) {
+                        const MaliCachedVertex *vp = last_provoking ? vptrs[i + 2u] : vptrs[i];
+                        pass_tris++;
+                        pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
+                                                         vptrs[i], vptrs[i + 1u],
+                                                         vptrs[i + 2u], vp,
+                                                         i / 3u, d->dcd_flags,
+                                                         frag_var_count,
+                                                         clip_x0, clip_y0,
+                                                         clip_x1, clip_y1,
+                                                         sample_mask, use_depth,
+                                                         depth_func, depth_write,
+                                                         depth_buf, rt_dirty,
+                                                         rt_dirty_tiles, tiles_x);
+                    }
+                    break;
 
-            case MALI_DRAW_TRIANGLE_STRIP:
-                for (uint32_t i = 0; i + 2u < idx_count; i++) {
-                    const MaliCachedVertex *a = (i & 1u) ? vptrs[i + 1u] : vptrs[i];
-                    const MaliCachedVertex *b = (i & 1u) ? vptrs[i] : vptrs[i + 1u];
-                    const MaliCachedVertex *c = vptrs[i + 2u];
-                    const MaliCachedVertex *vp = last_provoking ? vptrs[i + 2u] : vptrs[i];
-                    pass_tris++;
-                    pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
-                                                     a, b, c, vp,
-                                                     i, d->dcd_flags,
-                                                     frag_var_count,
-                                                     clip_x0, clip_y0,
-                                                     clip_x1, clip_y1,
-                                                     sample_mask, use_depth,
-                                                     depth_func, depth_write,
-                                                     depth_buf, rt_dirty,
-                                                     rt_dirty_tiles, tiles_x);
+                case MALI_DRAW_TRIANGLE_STRIP:
+                    for (uint32_t i = 0; i + 2u < idx_count; i++) {
+                        const MaliCachedVertex *a = (i & 1u) ? vptrs[i + 1u] : vptrs[i];
+                        const MaliCachedVertex *b = (i & 1u) ? vptrs[i] : vptrs[i + 1u];
+                        const MaliCachedVertex *c = vptrs[i + 2u];
+                        const MaliCachedVertex *vp = last_provoking ? vptrs[i + 2u] : vptrs[i];
+                        pass_tris++;
+                        pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
+                                                         a, b, c, vp,
+                                                         i, d->dcd_flags,
+                                                         frag_var_count,
+                                                         clip_x0, clip_y0,
+                                                         clip_x1, clip_y1,
+                                                         sample_mask, use_depth,
+                                                         depth_func, depth_write,
+                                                         depth_buf, rt_dirty,
+                                                         rt_dirty_tiles, tiles_x);
+                    }
+                    break;
+
+                case MALI_DRAW_TRIANGLE_FAN:
+                case MALI_DRAW_POLYGON:
+                    for (uint32_t i = 1u; i + 1u < idx_count; i++) {
+                        const MaliCachedVertex *vp = last_provoking ? vptrs[i + 1u] : vptrs[i];
+                        pass_tris++;
+                        pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
+                                                         vptrs[0], vptrs[i],
+                                                         vptrs[i + 1u], vp,
+                                                         i - 1u, d->dcd_flags,
+                                                         frag_var_count,
+                                                         clip_x0, clip_y0,
+                                                         clip_x1, clip_y1,
+                                                         sample_mask, use_depth,
+                                                         depth_func, depth_write,
+                                                         depth_buf, rt_dirty,
+                                                         rt_dirty_tiles, tiles_x);
+                    }
+                    break;
+
+                case MALI_DRAW_QUADS:
+                    for (uint32_t i = 0; i + 3u < idx_count; i += 4u) {
+                        const MaliCachedVertex *vp = last_provoking ? vptrs[i + 3u] : vptrs[i];
+                        pass_tris += 2u;
+                        pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
+                                                         vptrs[i], vptrs[i + 1u],
+                                                         vptrs[i + 2u], vp,
+                                                         i / 4u, d->dcd_flags,
+                                                         frag_var_count,
+                                                         clip_x0, clip_y0,
+                                                         clip_x1, clip_y1,
+                                                         sample_mask, use_depth,
+                                                         depth_func, depth_write,
+                                                         depth_buf, rt_dirty,
+                                                         rt_dirty_tiles, tiles_x);
+                        pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
+                                                         vptrs[i], vptrs[i + 2u],
+                                                         vptrs[i + 3u], vp,
+                                                         i / 4u, d->dcd_flags,
+                                                         frag_var_count,
+                                                         clip_x0, clip_y0,
+                                                         clip_x1, clip_y1,
+                                                         sample_mask, use_depth,
+                                                         depth_func, depth_write,
+                                                         depth_buf, rt_dirty,
+                                                         rt_dirty_tiles, tiles_x);
+                    }
+                    break;
+
+                default:
+                    break;
                 }
-                break;
-
-            case MALI_DRAW_TRIANGLE_FAN:
-            case MALI_DRAW_POLYGON:
-                for (uint32_t i = 1u; i + 1u < idx_count; i++) {
-                    const MaliCachedVertex *vp = last_provoking ? vptrs[i + 1u] : vptrs[i];
-                    pass_tris++;
-                    pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
-                                                     vptrs[0], vptrs[i],
-                                                     vptrs[i + 1u], vp,
-                                                     i - 1u, d->dcd_flags,
-                                                     frag_var_count,
-                                                     clip_x0, clip_y0,
-                                                     clip_x1, clip_y1,
-                                                     sample_mask, use_depth,
-                                                     depth_func, depth_write,
-                                                     depth_buf, rt_dirty,
-                                                     rt_dirty_tiles, tiles_x);
+                if (mpass) {
+                    mali_metal_pass_notify_cpu_write(mpass);
                 }
-                break;
-
-            case MALI_DRAW_QUADS:
-                for (uint32_t i = 0; i + 3u < idx_count; i += 4u) {
-                    const MaliCachedVertex *vp = last_provoking ? vptrs[i + 3u] : vptrs[i];
-                    pass_tris += 2u;
-                    pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
-                                                     vptrs[i], vptrs[i + 1u],
-                                                     vptrs[i + 2u], vp,
-                                                     i / 4u, d->dcd_flags,
-                                                     frag_var_count,
-                                                     clip_x0, clip_y0,
-                                                     clip_x1, clip_y1,
-                                                     sample_mask, use_depth,
-                                                     depth_func, depth_write,
-                                                     depth_buf, rt_dirty,
-                                                     rt_dirty_tiles, tiles_x);
-                    pass_frags += rasterize_triangle(&fctx, f_rsd, frag_shader_va,
-                                                     vptrs[i], vptrs[i + 2u],
-                                                     vptrs[i + 3u], vp,
-                                                     i / 4u, d->dcd_flags,
-                                                     frag_var_count,
-                                                     clip_x0, clip_y0,
-                                                     clip_x1, clip_y1,
-                                                     sample_mask, use_depth,
-                                                     depth_func, depth_write,
-                                                     depth_buf, rt_dirty,
-                                                     rt_dirty_tiles, tiles_x);
-                }
-                break;
-
-            default:
-                break;
             }
 
             g_free(vptrs);
@@ -2555,7 +3034,27 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
         exec_frame_shader_dcd(s, as_nr, fbd, 2u, fbd->post_frame,
                               bx0, by0, bx1, by1, rt_count,
                               rt_rgba, rt_dirty, rt_dirty_tiles, tiles_x,
-                              draw_count);
+                              draw_count, mpass);
+    }
+
+    if (mpass) {
+        mali_metal_pass_end(mpass);
+        static int g_mp_stats_en = -1;
+        if (g_mp_stats_en < 0) {
+            g_mp_stats_en = (getenv("MALI_METAL_STATS") != NULL) ? 1 : 0;
+        }
+        if (g_mp_stats_en) {
+            static uint32_t g_mp_stat_cnt;
+            if ((++g_mp_stat_cnt % 25u) == 0u) {
+                uint64_t md = 0, mf = 0, ms = 0;
+                mali_metal_get_stats(&md, &mf, &ms);
+                fprintf(stderr, "[mali-metal] stats: ok=%llu shaders=%llu | fb: depth=%llu blend=%llu shader=%llu tex=%llu preframe=%llu\n",
+                        (unsigned long long)g_fb_metal_ok, (unsigned long long)ms,
+                        (unsigned long long)g_fb_depth, (unsigned long long)g_fb_blend,
+                        (unsigned long long)g_fb_shader, (unsigned long long)g_fb_tex,
+                        (unsigned long long)g_fb_preframe);
+            }
+        }
     }
 
     /* Diagnostic pixel verification for fullscreen passes */
@@ -2694,10 +3193,7 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
                     }
                 }
             }
-            g_free(rt_rgba[rt]);
         }
-        g_free(rt_dirty_tiles[rt]);
     }
     g_free(tem_bitmap);
-    g_free(depth_buf);
 }

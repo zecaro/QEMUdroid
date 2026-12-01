@@ -34,6 +34,7 @@
 #include "mt6768_disp.h"
 #include "mt6768_mali.h"
 #include "mt6768_input.h"
+#include "mt6768_usb.h"
 
 #define TYPE_MT6768_A55_CPU     ARM_CPU_TYPE_NAME("mt6768-a55")
 
@@ -146,6 +147,21 @@ static void mt6768_modify_dtb(const struct arm_boot_info *info, void *fdt)
 
     /* Inject FocalTech FT8057S touchscreen on SPI2 + MediaTek keypad */
     mt6768_input_inject_dtb(fdt);
+
+    /* Ground USB OTG ID pin via /extcon_usb so MT6768 MUSB enters Host Mode for usb-net */
+    off = fdt_path_offset(fdt, "/extcon_usb");
+    if (off >= 0) {
+        int pio_off = fdt_path_offset(fdt, "/pinctrl");
+        uint32_t pio_ph = (pio_off >= 0) ? fdt_get_phandle(fdt, pio_off) : 0x20;
+        if (pio_ph) {
+            uint32_t id_gpio[3] = {
+                cpu_to_be32(pio_ph),
+                cpu_to_be32(41), /* GPIO 41 reads 0 (LOW) -> USB_ROLE_HOST */
+                cpu_to_be32(0),  /* GPIO_ACTIVE_HIGH */
+            };
+            fdt_setprop(fdt, off, "id-gpios", id_gpio, sizeof(id_gpio));
+        }
+    }
 
     /* If a virtual microSD card (-drive id=sdcard) is attached, mark mmc1 non-removable */
     if (blk_by_name("sdcard")) {
@@ -280,6 +296,8 @@ static void mt6768_a05m_init(MachineState *machine)
 
     /* 1. RAM and On-Chip SRAM + Preloader/LK sram_log_header + DVFSP CSRAM */
     memory_region_add_subregion(sysmem, MT6768_RAM_BASE, machine->ram);
+    mt6768_ram_host_base = memory_region_get_ram_ptr(machine->ram);
+    mt6768_ram_host_size = machine->ram_size;
     {
         MemoryRegion *sram1 = g_new(MemoryRegion, 1);
         MemoryRegion *sram2 = g_new(MemoryRegion, 1);
@@ -387,6 +405,7 @@ static void mt6768_a05m_init(MachineState *machine)
     mt6768_disp_init(sysmem, gic);
     mt6768_mali_init(sysmem, gic);
     mt6768_input_init(sysmem, gic);
+    mt6768_usb_create(sysmem, qdev_get_gpio_in(gic, MT6768_IRQ_USB));
     mt6768_msdc_create(sysmem, MT6768_MSDC0_BASE,
                        qdev_get_gpio_in(gic, MT6768_IRQ_MSDC0),
                        "mtk-msdc0", blk_by_name("emmc"));

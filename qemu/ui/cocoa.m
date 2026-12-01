@@ -95,6 +95,7 @@ static const DisplayChangeListenerOps dcl_ops = {
 };
 static DisplayChangeListener dcl = {
     .ops = &dcl_ops,
+    .update_interval = 16, /* 60 Hz display refresh for smooth Android UI */
 };
 static QKbdState *kbd;
 static int cursor_hide = 1;

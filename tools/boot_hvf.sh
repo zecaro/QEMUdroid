@@ -82,6 +82,13 @@ if [[ -f "${SDCARD}" ]]; then
     SD_ARGS=(-drive "if=none,id=sdcard,format=raw,file=${SDCARD}")
 fi
 
+USB_NET="${USB_NET:-1}"
+LOGLEVEL="${LOGLEVEL:-4}"
+NET_ARGS=()
+if [[ "${USB_NET}" == "1" ]]; then
+    NET_ARGS=(-netdev "user,id=net0" -device "usb-net,netdev=net0,port=1")
+fi
+
 echo "[boot_hvf] TEE Sidecar READY! Launching 8-core native Apple Silicon HVF..."
 "${QEMU}" \
     -name "QEMUdroid (HVF)" \
@@ -95,7 +102,8 @@ echo "[boot_hvf] TEE Sidecar READY! Launching 8-core native Apple Silicon HVF...
     -dtb "${EXTRACTED}/boot_dtb_0.dtb" \
     -drive "if=none,id=emmc,format=${DRIVE_FMT},file=${EMMC}" \
     "${SD_ARGS[@]}" \
-    -append "console=ttyS0,921600n1 earlycon=uart8250,mmio32,0x11002000 root=/dev/ram vmalloc=400M loglevel=6 loop.max_part=7 cpuidle.off=1 androidboot.hardware=mt6768 androidboot.boot_devices=bootdevice androidboot.verifiedbootstate=orange androidboot.vbmeta.device_state=unlocked androidboot.vbmeta.avb_version=1.0 androidboot.vbmeta.hash_alg=sha256 androidboot.un=W1541303000001234567 tp_lcm=n28_ft8057s_dsi_vdo_hdp_dsbj_mantix" \
+    "${NET_ARGS[@]}" \
+    -append "console=ttyS0,921600n1 earlycon=uart8250,mmio32,0x11002000 root=/dev/ram vmalloc=400M loglevel=${LOGLEVEL} loop.max_part=7 cpuidle.off=1 androidboot.hardware=mt6768 androidboot.boot_devices=bootdevice androidboot.verifiedbootstate=orange androidboot.vbmeta.device_state=unlocked androidboot.vbmeta.avb_version=1.0 androidboot.vbmeta.hash_alg=sha256 androidboot.un=W1541303000001234567 tp_lcm=n28_ft8057s_dsi_vdo_hdp_dsbj_mantix" \
     -display "${DISPLAY_MODE}" \
     -qmp "unix:${QMP_SOCK},server=on,wait=off" \
     "${EXTRA_ARGS[@]}"

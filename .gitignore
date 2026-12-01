@@ -26,6 +26,7 @@ qemu/hw/*
 qemu/hw/arm/*
 !qemu/hw/arm/mt6768_*.c
 !qemu/hw/arm/mt6768_*.h
+!qemu/hw/arm/mt6768_*.m
 !qemu/hw/arm/Kconfig
 !qemu/hw/arm/meson.build
 !qemu/target/

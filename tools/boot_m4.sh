@@ -27,6 +27,12 @@ if [[ ! -f "${EMMC}" ]]; then
     exit 1
 fi
 
+USB_NET="${USB_NET:-1}"
+NET_ARGS=()
+if [[ "${USB_NET}" == "1" && -z "${SNAP}" ]]; then
+    NET_ARGS=(-netdev "user,id=net0" -device "usb-net,netdev=net0,port=1")
+fi
+
 mkdir -p "${ROOT}/logs"
 
 exec "${QEMU}" \
@@ -39,6 +45,7 @@ exec "${QEMU}" \
     -initrd "${EXTRACTED}/ramdisk.raw" \
     -dtb "${EXTRACTED}/boot_dtb_0.dtb" \
     -drive "if=none,id=emmc,format=${DRIVE_FMT},file=${EMMC}" \
+    "${NET_ARGS[@]}" \
     "${LOADVM_ARGS[@]}" \
     -append "console=ttyS0,921600n1 root=/dev/ram vmalloc=400M loglevel=3 loop.max_part=7 cpuidle.off=1 androidboot.hardware=mt6768 androidboot.boot_devices=bootdevice androidboot.verifiedbootstate=orange androidboot.vbmeta.device_state=unlocked androidboot.vbmeta.avb_version=1.0 androidboot.vbmeta.hash_alg=sha256 androidboot.un=W1541303000001234567 tp_lcm=n28_ft8057s_dsi_vdo_hdp_dsbj_mantix" \
     -display "${DISPLAY_MODE}" \

@@ -8,12 +8,14 @@ OUT="/tmp/libqemudroid_mali_${TS}.dylib"
 TMP_PATH="/tmp/qemudroid_mali.path.tmp"
 DEST_PATH="/tmp/qemudroid_mali.path"
 
-clang -O2 -shared -fPIC -DMALI_EMU_DYLIB -Wall -Wno-unused-function \
+clang -O3 -shared -fPIC -DMALI_EMU_DYLIB -Wall -Wno-unused-function \
     -I"${ARM}" \
     "${ARM}/mt6768_mali_exec.c" \
     "${ARM}/mt6768_mali_bifrost.c" \
     "${ARM}/mt6768_mali_mem.c" \
     "${ARM}/mt6768_mali_raster.c" \
+    -fobjc-arc "${ARM}/mt6768_mali_metal.m" \
+    -framework Metal -framework Foundation \
     -lm -lpthread \
     -o "${OUT}"
 

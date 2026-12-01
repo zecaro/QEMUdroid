@@ -16,8 +16,13 @@ arm_ss.add(when: 'CONFIG_MT6768_A05M', if_true: files(
   'mt6768_mali_mem.c',
   'mt6768_mali_raster.c',
   'mt6768_input.c',
+  'mt6768_usb.c',
   'mt6768_a05m.c',
 ))
+if host_os == 'darwin'
+  metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+  arm_ss.add(when: 'CONFIG_MT6768_A05M', if_true: [files('mt6768_mali_metal.m'), metal_dep])
+endif
 arm_ss.add(when: 'CONFIG_ACPI', if_true: files('virt-acpi-build.c'))
 arm_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic_boards.c'))
 arm_ss.add(when: 'CONFIG_EMCRAFT_SF2', if_true: files('msf2-som.c'))

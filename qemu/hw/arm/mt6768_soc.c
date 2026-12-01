@@ -68,6 +68,10 @@ void mt6768_poll_check(const char *name, hwaddr addr, uint32_t val)
 OBJECT_DECLARE_SIMPLE_TYPE(MtkApUartState, MTK_APUART)
 
 #define MTK_UART_RX_FIFO_SIZE 64
+#define MTK_UART_TX_BUF_SIZE  256
+
+uint8_t *mt6768_ram_host_base;
+uint64_t mt6768_ram_host_size;
 
 struct MtkApUartState {
     SysBusDevice parent_obj;
@@ -92,7 +96,20 @@ struct MtkApUartState {
     unsigned rx_head;
     unsigned rx_count;
     bool break_pending;
+
+    uint8_t tx_buf[MTK_UART_TX_BUF_SIZE];
+    unsigned tx_len;
 };
+
+static inline void mtk_apuart_flush_tx(MtkApUartState *s)
+{
+    if (s->tx_len > 0) {
+        if (qemu_chr_fe_backend_connected(&s->chr)) {
+            qemu_chr_fe_write_all(&s->chr, s->tx_buf, s->tx_len);
+        }
+        s->tx_len = 0;
+    }
+}
 
 static void mtk_apuart_update_irq(MtkApUartState *s)
 {
@@ -174,7 +191,10 @@ static void mtk_apuart_write(void *opaque, hwaddr addr, uint64_t val,
         } else {
             uint8_t ch = val & 0xff;
             if (qemu_chr_fe_backend_connected(&s->chr)) {
-                qemu_chr_fe_write_all(&s->chr, &ch, 1);
+                s->tx_buf[s->tx_len++] = ch;
+                if (ch == '\n' || s->tx_len >= MTK_UART_TX_BUF_SIZE) {
+                    mtk_apuart_flush_tx(s);
+                }
             }
             s->thre_ipending = 1;
             mtk_apuart_update_irq(s);
@@ -616,6 +636,18 @@ typedef struct {
 
 static MtkM4uState *g_mtk_m4u;
 
+static inline uint32_t m4u_read_u32(hwaddr pa)
+{
+    uint8_t *p = mt6768_ram_direct_ptr(pa, 4);
+    if (likely(p != NULL)) {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        return le32_to_cpu(v);
+    }
+    return address_space_ldl_le(&address_space_memory, pa,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
 bool mt6768_m4u_translate(uint32_t mva, hwaddr *out_pa)
 {
     if (!g_mtk_m4u) {
@@ -627,9 +659,7 @@ bool mt6768_m4u_translate(uint32_t mva, hwaddr *out_pa)
         return false;
     }
     uint32_t l1_idx = mva >> 20;
-    uint32_t l1 = address_space_ldl_le(&address_space_memory,
-                                       (hwaddr)(pt_base + l1_idx * 4),
-                                       MEMTXATTRS_UNSPECIFIED, NULL);
+    uint32_t l1 = m4u_read_u32((hwaddr)(pt_base + l1_idx * 4));
     uint32_t l1_type = l1 & 0x3;
     if (l1_type == 2) { /* 1 MiB section */
         uint64_t hi = (((uint64_t)((l1 >> 9) & 1) << 32) |
@@ -642,9 +672,7 @@ bool mt6768_m4u_translate(uint32_t mva, hwaddr *out_pa)
                           ((uint64_t)((l1 >> 4) & 1) << 33));
         uint64_t l2_base = l2_hi | (l1 & 0xfffffc00u);
         uint32_t l2_idx = (mva >> 12) & 0xff;
-        uint32_t l2 = address_space_ldl_le(&address_space_memory,
-                                           (hwaddr)(l2_base + l2_idx * 4),
-                                           MEMTXATTRS_UNSPECIFIED, NULL);
+        uint32_t l2 = m4u_read_u32((hwaddr)(l2_base + l2_idx * 4));
         if ((l2 & 0x3) == 2 || (l2 & 0x3) == 3) { /* Small 4KiB page */
             uint64_t hi = (((uint64_t)((l2 >> 9) & 1) << 32) |
                            ((uint64_t)((l2 >> 4) & 1) << 33));

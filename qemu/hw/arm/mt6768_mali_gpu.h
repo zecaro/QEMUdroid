@@ -327,14 +327,27 @@ typedef struct {
     bool      out_rt_written[MALI_MAX_RTS];
 } MaliDrawCtx;
 
+#include "mt6768_mali_metal.h"
+
 /* =========================================================================
- * Worker 1: Bifrost v7 Shader VM (mt6768_mali_bifrost.c)
+ * Worker 1: Bifrost v7 Shader VM & Metal MSL Compiler (mt6768_mali_bifrost.c)
  * ========================================================================= */
 bool mali_bifrost_run_shader(MaliDrawCtx *ctx, uint64_t shader_va,
                              bool is_fragment, const uint32_t rsd[16]);
+const void *mali_bifrost_get_shader_handle(MtkMaliState *s, unsigned as_nr,
+                                           uint64_t shader_va);
+bool mali_bifrost_run_shader_handle(MaliDrawCtx *ctx, const void *sh_handle,
+                                    bool is_fragment, const uint32_t rsd[16]);
 uint32_t mali_bifrost_shader_var_count(MtkMaliState *s, unsigned as_nr,
                                        uint64_t shader_va,
                                        const uint32_t rsd[16]);
+bool mali_bifrost_get_metal_shader(MtkMaliState *s, unsigned as_nr,
+                                   uint64_t shader_va, const uint32_t rsd[16],
+                                   uint32_t rt0_reg_fmt,
+                                   uint32_t var_fmts_packed,
+                                   uint64_t *out_shader_key,
+                                   uint32_t *out_tex_mask,
+                                   uint8_t out_tex_samp[MALI_METAL_MAX_TEX]);
 void mali_bifrost_invalidate_shaders(void);
 
 /* =========================================================================
@@ -345,6 +358,8 @@ void mali_mem_sample_tex2d(MaliDrawCtx *ctx, uint32_t tex_idx, uint32_t samp_idx
 void mali_mem_fetch_tex2d(MaliDrawCtx *ctx, uint32_t tex_idx,
                           int32_t ix, int32_t iy, uint32_t mip,
                           float out_rgba[4]);
+bool mali_mem_export_tex2d(MaliDrawCtx *ctx, uint32_t tex_idx, uint32_t samp_idx,
+                           MaliMetalTexBinding *out);
 
 void mali_mem_blend_rt(MaliDrawCtx *ctx, uint32_t rt_idx,
                        const float src_rgba[4], uint32_t dst_rgba8,

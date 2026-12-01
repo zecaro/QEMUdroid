@@ -26,6 +26,21 @@ MtkScratchState *mt6768_add_scratch(MemoryRegion *sysmem, const char *name,
 
 void mt6768_soc_init(MemoryRegion *sysmem, DeviceState *gic, bool secure_mode);
 
+/* Direct host pointer fast-path into MT6768 guest DRAM (0x40000000..+ram_size) */
+extern uint8_t *mt6768_ram_host_base;
+extern uint64_t mt6768_ram_host_size;
+
+static inline uint8_t *mt6768_ram_direct_ptr(hwaddr pa, size_t len)
+{
+    if (likely(mt6768_ram_host_base != NULL && pa >= 0x40000000ULL)) {
+        uint64_t off = pa - 0x40000000ULL;
+        if (likely(off + len <= mt6768_ram_host_size && off + len >= off)) {
+            return mt6768_ram_host_base + off;
+        }
+    }
+    return NULL;
+}
+
 /* Translate MediaTek M4U MVA (32-bit) to guest PA via M4U ARMv7 short-desc PT */
 bool mt6768_m4u_translate(uint32_t mva, hwaddr *out_pa);
 

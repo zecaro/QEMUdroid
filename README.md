@@ -21,7 +21,8 @@ Full-system **QEMU 10.0.0 (ARM64)** machine emulation that boots an **unmodified
 | **Cold Boot to One UI 5.1 Home** | **~30 seconds** (8× Apple Silicon HVF vCPUs) | ~5–6 minutes (8× multi-threaded TCG) |
 | **Instant Resume (`loadvm`)** | — | **~2 seconds** (`SNAP=launcher`) |
 | **TrustZone & Keymint** | **Real stock ATF `1.6_s` + TEEGRIS `4.2.0.0`** via Shared-RAM TCG-TEE Sidecar | Real stock ATF `1.6_s` + TEEGRIS `4.2.0.0` in-process |
-| **GPU Acceleration** | Stock `mali` DDK `r32p1` + `libGLES_mali.so` on emulated **Mali-G52 MC2** (~19–30 FPS, **0.85s live GPU hot-reload**) | Same emulated Mali-G52 MC2 backend |
+| **GPU Acceleration** | Stock `mali` DDK `r32p1` + `libGLES_mali.so` on **Mali-G52 MC2 → Native Apple Metal** (Bifrost v7 → MSL, **~60 FPS**, >99% Metal offload, ~24–28% idle CPU, 1.5s hot-reload) | Software Bifrost v7 CPU backend (or Apple Metal on macOS) |
+| **Networking** | **Live Internet (`eth0`)** via emulated MediaTek MUSB OTG + USB-Ethernet CDC-ECM (`slirp` NAT + DHCP + DNS) | Same |
 | **Storage** | 16 GiB sparse GPT eMMC (`MSDC0`) + virtual FAT32 microSD (`MSDC1`) | Same |
 | **Display & Input** | 720×1600 HD+ Cocoa window + native toolbar (`Power`, `Unlock`, `Vol±`, `Awake`) + FocalTech touch | Same |
 
@@ -74,7 +75,9 @@ flowchart LR
 | `qemu/hw/arm/mt6768_cmdq.c/.h` | MediaTek Global Command Engine (GCE / CMDQ @ `0x10238000`) 64-bit instruction executor |
 | `qemu/hw/arm/mt6768_disp.c/.h` | MediaTek `dispsys` (`OVL0`, `OVL0_2L`, `RDMA0`, `DSI0`, `mm_mutex`) + atomic OVL frame latch + 60 Hz VSYNC + 720×1600 display console |
 | `qemu/hw/arm/mt6768_mali.c/.h` | ARM Mali-G52 MC2 (Bifrost v7, `GPU_ID 0x72120000`) control, PM, 4-level LPAE MMU, Job Manager (`JS0..JS2`), `VMState`, and `dlopen` hot-reload |
-| `qemu/hw/arm/mt6768_mali_{bifrost,exec,raster,mem}.c`, `mt6768_mali_gpu.h` | Software Bifrost v7 GPU backend: Job Chain walker, Bifrost v7 ISA (`+TEXC`/`texelFetch`, `+LD_VAR`, `+LEA_ATTR_IMM`, `*FMA_RSCALE` `.left`/`.n`/`.scale16`, `+BLEND` & recursive Blend Shaders, `+ATEST`, Pre/Post-Frame Shaders), 16-thread tile rasterizer, 32×32 Tile Enable Map, AFBC/u-interleaved/linear codecs |
+| `qemu/hw/arm/mt6768_mali_metal.m/.h` | Native **Apple Metal** hardware GPU backend (macOS / Apple Silicon Unified Memory zero-copy RT, Bifrost v7 → MSL 2.x fragment shader compiler, hardware triangle rasterization, texture sampling, fixed-function alpha blending) |
+| `qemu/hw/arm/mt6768_mali_{bifrost,exec,raster,mem}.c`, `mt6768_mali_gpu.h` | Mali-G52 Bifrost v7 GPU engine: Job Chain walker, Bifrost v7 ISA + Bifrost→MSL compiler (`+TEXC`/`texelFetch`, `+LD_VAR`, `+LEA_ATTR_IMM`, `*FMA_RSCALE` `.left`/`.n`/`.scale16`, `*FREXPE`/`*FREXPM`/`+FLOGD`, `+BLEND` & recursive Blend Shaders, `+ATEST`, Pre/Post-Frame Shaders), Metal pass batching + CPU fallback, 32×32 Tile Enable Map, AFBC/u-interleaved/linear codecs |
+| `qemu/hw/arm/mt6768_usb.c/.h` | MediaTek MUSB OTG host controller + virtual USB-Ethernet CDC-ECM adapter wired to QEMU user-mode networking (`slirp` NAT, live `eth0` in Android) |
 | `qemu/hw/arm/mt6768_input.c/.h` | FocalTech FT8057S SPI2 touchscreen + EINT0 IRQ controller and MTK Keypad (`mtk-kpd`) |
 | `qemu/ui/cocoa.m` | Native macOS Cocoa titlebar toolbar (`Power`, `Unlock`, `Vol+`, `Vol-`, `Awake`) + accurate ABS touch dispatch |
 | `tools/reload_gpu.sh` | Live-compiles & hot-swaps the Mali-G52 GPU backend into a running VM in **~0.85s** without rebooting Android |
@@ -103,10 +106,15 @@ flowchart LR
   - Fixed Bifrost `+LEA_ATTR_IMM`, multi-rect Fragment Jobs, `pre_frame0==0` clear writeback, recursive `BLEND_SHADER`, `*FMA_RSCALE` `.left`/`.n`/`.scale16` (Skia rounded rects), and 32×32 Tile Enable Map
   - Virtual FAT32 microSD (`MSDC1` SDHC v2.0) + 64-bit `media.omx`/`media.c2` & `WebViewZygote` proxy + macOS Cocoa toolbar
 
-### Roadmap (M7+)
+- [x] **M7 — Native Apple Metal GPU Backend (60 FPS), USB-Ethernet Internet & OVL Cascade:**
+  - **Native Apple Metal Backend (`mt6768_mali_metal.m/.h` + Bifrost v7 → MSL compiler):** Translates stock `libGLES_mali.so` Bifrost v7 fragment shaders directly to Metal Shading Language (MSL 2.x) on Apple Silicon Unified Memory (zero-copy RT, hardware rasterization, hardware texture sampling, algebraic Mali 12-bit blend → Metal pipeline solver). Achieves **`60 FPS` (`59.6–61.7 FPS`)**, **`7/7 PASS`** on `GpuDebug`, **>99% Metal offload** in One UI, **22× lower CPU shader load**, and **~24–28% idle CPU**.
+  - **Live Internet (`eth0`):** Emulated MediaTek `MUSB` OTG host controller + virtual USB-Ethernet CDC-ECM (`mt6768_usb.c/.h`) wired to QEMU `slirp` NAT for full DHCP/DNS/HTTPS connectivity in Android.
+  - **Display OVL Cascade & Blending:** Dynamic `OVL_SRC_CON.BG_IN` (`OVL0_2L → OVL0`) ordering, `CONST_BLD`, `COLOR`/`DIM` constant layers, and interleaved `OVL_DATAPATH_EXT_CON` (`EL0..EL2`) for crisp Status Bar, Navigation Bar, and Notification Shade transparency.
 
-- [ ] **GPU Polish & Host Acceleration:** Fix remaining `ImageWallpaper` / notification blur / stencil edge cases; explore Metal / LLVM JIT acceleration for the Bifrost backend.
-- [ ] **Networking & ADB:** Emulate MediaTek `MUSB` USB gadget (`CDC-ECM` / `RNDIS` + `FunctionFS` for native `adb`) and/or `CCCI` virtual 4G/LTE modem for full internet connectivity.
+### Roadmap (M8+)
+
+- [ ] **GPU Polish:** Hardware depth/stencil attachment in Metal passes, Home screen `ImageWallpaper` / notification blur polish, and Vulkan/OpenGL host backend for Linux.
+- [ ] **Native ADB over USB:** Emulate MediaTek `MUSB` peripheral/gadget mode (`FunctionFS`) for direct `adb` over USB alongside `eth0`.
 - [ ] **32-bit App Execution on Apple Silicon HVF:** Route AArch32 EL0 apps transparently via a TCG helper or user-mode translation path while keeping the kernel and 64-bit userspace on HVF.
 
 ---
@@ -114,8 +122,8 @@ flowchart LR
 ## Known Limitations
 
 - **Apple Silicon HVF & 32-bit APKs:** Apple Silicon CPUs do not support hardware AArch32 EL0 (`EL0_32`). 64-bit apps and universal 32/64-bit apps (including WebView) run natively under HVF, while legacy 32-bit-only (`armeabi`/`armeabi-v7a`) APKs require pure TCG mode (`./tools/boot_m4.sh`).
-- **Offline by Default:** Wi-Fi (`mtk-wmt`/Connsys), cellular modem (`CCCI`), and USB networking (`MUSB`) are not yet emulated; APKs can be sideloaded via the virtual microSD card (`emmc/sdcard.img`).
-- **Minor GPU Visual Quirks:** The Home screen `ImageWallpaper` currently renders black (the Lock Screen wallpaper renders in full color), the Notification Shade background blur is transparent, and hardware stencil testing is not yet enabled.
+- **Wireless Radios:** Wi-Fi (`mtk-wmt`/Connsys) and cellular modem (`CCCI`) are not yet emulated; internet access is provided automatically over USB-Ethernet (`eth0`).
+- **Minor GPU Visual Quirks:** Hardware stencil testing is not yet enabled, and passes requiring depth buffers or custom blend shaders transparently fall back to the CPU Bifrost engine.
 
 ---
 

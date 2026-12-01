@@ -25,6 +25,7 @@
 #include "mt6768_tee_bridge.h"
 #include "mt6768_audio_hal64.h"
 #include "mt6768_zygote32_stub64.h"
+#include "mt6768_media_hal64.h"
 
 #define MT6768_GICD_BASE        0x0c000000ULL
 #define GICD_ISPENDR_OFF        0x0200ULL
@@ -667,7 +668,7 @@ static bool mt6768_hvf_promote_elf64(CPUState *cpu, uint64_t bprm,
  *     daemons — crucially lets execve() finish and unlock cred_guard_mutex so
  *     vold/lmkd mm_access() on /proc/<pid> NEVER deadlocks!).
  */
-static void mt6768_hvf_build_stub_elf64(uint8_t out[4096], bool exit_only)
+static void mt6768_hvf_build_stub_elf64(uint8_t out[4096], int exit_code)
 {
     memset(out, 0, 4096);
     /* ELF64 header (ET_DYN=3, EM_AARCH64=183, e_entry=0x100, e_phoff=64, e_phnum=2) */
@@ -705,9 +706,9 @@ static void mt6768_hvf_build_stub_elf64(uint8_t out[4096], bool exit_only)
     memcpy(out + 64, phdr_load, 56);
     memcpy(out + 120, phdr_stack, 56);
 
-    if (exit_only) {
-        static const uint32_t code[4] = {
-            0xd2800000u, /* mov x0, #0 */
+    if (exit_code >= 0) {
+        uint32_t code[4] = {
+            0xd2800000u | (((uint32_t)exit_code & 0xffffu) << 5), /* mov x0, #exit_code */
             0xd2800bc8u, /* mov x8, #94 (__NR_exit_group) */
             0xd4000001u, /* svc #0 */
             0x17fffffdu, /* b .-12 */
@@ -822,6 +823,39 @@ static bool mt6768_hvf_hvc_handler(CPUState *cpu)
             env->pc = MT6768_LOAD_ELF64_VA;
             return true;
         }
+        if (strstr(fname, "android.hardware.media.omx@1.0-service") &&
+            mt6768_hvf_promote_any_elf64(cpu, bprm,
+                                         mt6768_media_omx64_elf,
+                                         "media.omx64")) {
+            env->pc = MT6768_LOAD_ELF64_VA;
+            return true;
+        }
+        if (strstr(fname, "android.hardware.media.c2@1.2-mediatek") &&
+            mt6768_hvf_promote_any_elf64(cpu, bprm,
+                                         mt6768_media_c2_64_elf,
+                                         "media.c2_64")) {
+            env->pc = MT6768_LOAD_ELF64_VA;
+            return true;
+        }
+        if (strstr(fname, "dex2oat32") ||
+            strstr(fname, "art_exec")) {
+            /* 32-bit AOT compiler: exit(1) immediately so installd skips 32-bit odex
+             * cleanly and completes APK installation with the 64-bit dex2oat64 output! */
+            static uint8_t exit1_elf64[4096];
+            static bool exit1_init;
+            if (!exit1_init) {
+                mt6768_hvf_build_stub_elf64(exit1_elf64, 1);
+                exit1_init = true;
+            }
+            if (mt6768_hvf_promote_any_elf64(cpu, bprm, exit1_elf64,
+                                             fname[0] ? fname : "dex2oat32")) {
+                env->pc = MT6768_LOAD_ELF64_VA;
+                return true;
+            }
+            env->xregs[0] = 1;
+            env->pc = MT6768_DO_GROUP_EXIT_VA;
+            return true;
+        }
         if (strstr(fname, "boringssl_self_test32") ||
             strstr(fname, "samsungpowersoundplay") ||
             strstr(fname, "thermal_manager")) {
@@ -829,7 +863,7 @@ static bool mt6768_hvf_hvc_handler(CPUState *cpu)
             static uint8_t exit_elf64[4096];
             static bool exit_init;
             if (!exit_init) {
-                mt6768_hvf_build_stub_elf64(exit_elf64, true);
+                mt6768_hvf_build_stub_elf64(exit_elf64, 0);
                 exit_init = true;
             }
             if (mt6768_hvf_promote_any_elf64(cpu, bprm, exit_elf64,
@@ -850,7 +884,7 @@ static bool mt6768_hvf_hvc_handler(CPUState *cpu)
         static uint8_t idle_elf64[4096];
         static bool idle_init;
         if (!idle_init) {
-            mt6768_hvf_build_stub_elf64(idle_elf64, false);
+            mt6768_hvf_build_stub_elf64(idle_elf64, -1);
             idle_init = true;
         }
         if (mt6768_hvf_promote_any_elf64(cpu, bprm, idle_elf64,

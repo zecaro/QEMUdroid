@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/Users/joe/Research/QEMUdroid"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 QEMU="${ROOT}/qemu/build/qemu-system-aarch64"
+QEMU_IMG="${QEMU_IMG:-$(command -v qemu-img || echo "${ROOT}/qemu/build/qemu-img")}"
 EXTRACTED="${ROOT}/unpacked/extracted"
 ATF="${EXTRACTED}/tee-verified_0_atf.bin"
 TEE="${EXTRACTED}/tee-verified_3_tee.bin"
 TZAR="${ROOT}/unpacked/tzar.img"
 
 EMMC="${EMMC:-${ROOT}/emmc/a05m_hvf.qcow2}"
+SDCARD="${SDCARD:-${ROOT}/emmc/sdcard.img}"
 DRIVE_FMT="${DRIVE_FMT:-qcow2}"
 SMP="${SMP:-8}"
 DISPLAY_MODE="${DISPLAY_MODE:-cocoa,show-cursor=on}"
@@ -19,8 +21,16 @@ SIDECAR_LOG="${SIDECAR_LOG:-${ROOT}/logs/hvf_sidecar_serial.log}"
 EXTRA_ARGS=("$@")
 
 if [[ ! -f "${EMMC}" ]]; then
-    echo "Creating HVF overlay ${EMMC} backed by a05m_provisioned.raw..."
-    /opt/homebrew/bin/qemu-img create -f qcow2 -b "${ROOT}/emmc/a05m_provisioned.raw" -F raw "${EMMC}"
+    BASE_EMMC="${BASE_EMMC:-${ROOT}/emmc/a05m_provisioned.raw}"
+    if [[ ! -f "${BASE_EMMC}" ]]; then
+        BASE_EMMC="${ROOT}/emmc/a05m_emmc.raw"
+    fi
+    if [[ ! -f "${BASE_EMMC}" ]]; then
+        echo "eMMC base image not found. Run: python3 ${ROOT}/tools/build_emmc.py" >&2
+        exit 1
+    fi
+    echo "Creating HVF overlay ${EMMC} backed by $(basename "${BASE_EMMC}")..."
+    "${QEMU_IMG}" create -f qcow2 -b "${BASE_EMMC}" -F raw "${EMMC}"
 fi
 
 mkdir -p "${ROOT}/logs"
@@ -67,6 +77,11 @@ if [[ ! -S "${TEE_SOCK}" ]]; then
     exit 1
 fi
 
+SD_ARGS=()
+if [[ -f "${SDCARD}" ]]; then
+    SD_ARGS=(-drive "if=none,id=sdcard,format=raw,file=${SDCARD}")
+fi
+
 echo "[boot_hvf] TEE Sidecar READY! Launching 8-core native Apple Silicon HVF..."
 "${QEMU}" \
     -name "QEMUdroid (HVF)" \
@@ -79,6 +94,7 @@ echo "[boot_hvf] TEE Sidecar READY! Launching 8-core native Apple Silicon HVF...
     -initrd "${EXTRACTED}/ramdisk.raw" \
     -dtb "${EXTRACTED}/boot_dtb_0.dtb" \
     -drive "if=none,id=emmc,format=${DRIVE_FMT},file=${EMMC}" \
+    "${SD_ARGS[@]}" \
     -append "console=ttyS0,921600n1 earlycon=uart8250,mmio32,0x11002000 root=/dev/ram vmalloc=400M loglevel=6 loop.max_part=7 cpuidle.off=1 androidboot.hardware=mt6768 androidboot.boot_devices=bootdevice androidboot.verifiedbootstate=orange androidboot.vbmeta.device_state=unlocked androidboot.vbmeta.avb_version=1.0 androidboot.vbmeta.hash_alg=sha256 androidboot.un=W1541303000001234567 tp_lcm=n28_ft8057s_dsi_vdo_hdp_dsbj_mantix" \
     -display "${DISPLAY_MODE}" \
     -qmp "unix:${QMP_SOCK},server=on,wait=off" \

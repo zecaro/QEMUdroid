@@ -7,17 +7,39 @@
  *   - MALI_JOB_FRAGMENT -> FBD/RTD parsing + mali_raster_exec_pass()
  */
 
+#ifndef MALI_EMU_DYLIB
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#endif
 #include "mt6768_mali_gpu.h"
+
+#ifdef MALI_EMU_DYLIB
+MaliHostOps g_mali_host_ops;
+void mali_raster_shutdown_pool(void);
+void mali_emu_set_ops(const MaliHostOps *ops)
+{
+    if (ops) {
+        g_mali_host_ops = *ops;
+    }
+}
+void mali_emu_shutdown(void)
+{
+    mali_raster_shutdown_pool();
+}
+#endif
 
 #define MAX_TILER_CTXS          64
 #define MAX_DRAWS_PER_CTX       2048
 
 typedef struct {
     bool     active;
+    bool     consumed;
     unsigned as_nr;
     uint64_t tiler_va;
+    uint64_t last_fbd_va;
+    uint64_t last_rt0_base;
+    uint32_t last_w;
+    uint32_t last_h;
     uint32_t count;
     uint64_t seq;
     MaliQueuedDraw draws[MAX_DRAWS_PER_CTX];
@@ -61,8 +83,13 @@ static MaliTilerQueue *tiler_queue_get(unsigned as_nr, uint64_t tiler_va,
     int slot = (free_idx >= 0) ? free_idx : oldest_idx;
     MaliTilerQueue *q = &g_tiler_queues[slot];
     q->active = true;
+    q->consumed = false;
     q->as_nr = as_nr;
     q->tiler_va = tiler_va;
+    q->last_fbd_va = 0;
+    q->last_rt0_base = 0;
+    q->last_w = 0;
+    q->last_h = 0;
     q->count = 0;
     q->seq = ++g_queue_seq;
     return q;
@@ -147,6 +174,12 @@ void mt6768_mali_exec_tiler(MtkMaliState *s, unsigned as_nr,
     }
 
     MaliTilerQueue *q = tiler_queue_get(as_nr, tiler_va, true);
+    if (q && q->consumed) {
+        q->count = 0;
+        q->consumed = false;
+        q->last_fbd_va = 0;
+        q->last_rt0_base = 0;
+    }
     if (!q || q->count >= MAX_DRAWS_PER_CTX) {
         static uint32_t g_drop_log;
         if (q && g_drop_log < 10) {
@@ -253,7 +286,6 @@ void mt6768_mali_exec_fragment(MtkMaliState *s, unsigned as_nr, uint64_t jc)
     MaliTilerQueue *q = fbd.tiler_va
         ? tiler_queue_get(as_nr, fbd.tiler_va, false)
         : NULL;
-    uint32_t draw_cnt = q ? q->count : 0;
 
     MaliRtdInfo rtds[MALI_MAX_RTS];
     memset(rtds, 0, sizeof(rtds));
@@ -294,6 +326,19 @@ void mt6768_mali_exec_fragment(MtkMaliState *s, unsigned as_nr, uint64_t jc)
         r->clear_rgba8 = decode_clear_rgba8(r->internal_fmt, r->clear_raw);
     }
 
+    uint64_t rt0_base = (rtds[0].wb_block >= MALI_BLOCK_AFBC)
+                      ? rtds[0].afbc_header_va : rtds[0].wb_base;
+    if (q && q->consumed &&
+        (q->last_fbd_va != fbd_va || q->last_rt0_base != rt0_base ||
+         q->last_w != fbd.width || q->last_h != fbd.height)) {
+        /* Different render pass / RT reusing tiler_va with 0 draws */
+        q->count = 0;
+        q->consumed = false;
+        q->active = false;
+        q = NULL;
+    }
+    uint32_t draw_cnt = q ? q->count : 0;
+
     g_frag_exec_cnt++;
     bool is_large = (fbd.width >= 360 || fbd.height >= 360);
     bool post_boot = (g_frag_exec_cnt >= 320);
@@ -330,7 +375,12 @@ void mt6768_mali_exec_fragment(MtkMaliState *s, unsigned as_nr, uint64_t jc)
                           q ? q->draws : NULL, draw_cnt);
 
     if (q) {
-        q->count = 0;
-        q->active = false;
+        /* Keep draws alive for sibling Fragment Jobs in a multi-rect pass sharing fbd_va & RT0 */
+        q->consumed = true;
+        q->last_fbd_va = fbd_va;
+        q->last_rt0_base = rt0_base;
+        q->last_w = fbd.width;
+        q->last_h = fbd.height;
+        q->seq = ++g_queue_seq;
     }
 }

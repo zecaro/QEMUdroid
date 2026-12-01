@@ -11,8 +11,103 @@
 #ifndef HW_ARM_MT6768_MALI_GPU_H
 #define HW_ARM_MT6768_MALI_GPU_H
 
+#ifdef MALI_EMU_DYLIB
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <inttypes.h>
+#include <math.h>
+#include <pthread.h>
+#include <unistd.h>
+
+typedef struct MtkMaliState MtkMaliState;
+
+typedef struct {
+    bool (*va_read)(MtkMaliState *s, unsigned as_nr, uint64_t va, void *buf, size_t len);
+    bool (*va_write)(MtkMaliState *s, unsigned as_nr, uint64_t va, const void *buf, size_t len);
+    void (*log_msg)(const char *msg);
+    void (*rcu_reg)(void);
+    void (*rcu_unreg)(void);
+} MaliHostOps;
+
+extern MaliHostOps g_mali_host_ops;
+void mali_emu_set_ops(const MaliHostOps *ops);
+void mali_emu_shutdown(void);
+
+static inline void rcu_register_thread(void)
+{
+    if (g_mali_host_ops.rcu_reg) {
+        g_mali_host_ops.rcu_reg();
+    }
+}
+
+static inline void rcu_unregister_thread(void)
+{
+    if (g_mali_host_ops.rcu_unreg) {
+        g_mali_host_ops.rcu_unreg();
+    }
+}
+
+static inline bool mt6768_mali_va_read(MtkMaliState *s, unsigned as_nr,
+                                       uint64_t va, void *buf, size_t len)
+{
+    return g_mali_host_ops.va_read(s, as_nr, va, buf, len);
+}
+
+static inline bool mt6768_mali_va_write(MtkMaliState *s, unsigned as_nr,
+                                        uint64_t va, const void *buf, size_t len)
+{
+    return g_mali_host_ops.va_write(s, as_nr, va, buf, len);
+}
+
+#define LOG_UNIMP 1
+static inline void mali_dylib_log(const char *fmt, ...)
+{
+    if (!g_mali_host_ops.log_msg) {
+        return;
+    }
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    g_mali_host_ops.log_msg(buf);
+}
+#define qemu_log_mask(mask, fmt, ...) mali_dylib_log(fmt, ##__VA_ARGS__)
+#define g_malloc(sz) malloc(sz)
+#define g_malloc0(sz) calloc(1, (sz))
+#define g_realloc(p, sz) realloc((p), (sz))
+#define g_free(p) free(p)
+#define g_new(t, n) ((t *)malloc(sizeof(t) * (size_t)(n)))
+#define g_new0(t, n) ((t *)calloc((size_t)(n), sizeof(t)))
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef CLAMP
+#define CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+#endif
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#endif
+#else
 #include "qemu/osdep.h"
 #include "mt6768_mali.h"
+
+typedef struct {
+    bool (*va_read)(MtkMaliState *s, unsigned as_nr, uint64_t va, void *buf, size_t len);
+    bool (*va_write)(MtkMaliState *s, unsigned as_nr, uint64_t va, const void *buf, size_t len);
+    void (*log_msg)(const char *msg);
+    void (*rcu_reg)(void);
+    void (*rcu_unreg)(void);
+} MaliHostOps;
+#endif
 
 /* Bifrost v7 Job Types */
 #define MALI_JOB_COMPUTE        4
@@ -276,6 +371,7 @@ uint32_t mali_mem_pixel_fmt_bpp(uint32_t pixel_fmt);
  * ========================================================================= */
 void mali_raster_exec_vertex(MtkMaliState *s, unsigned as_nr, uint64_t jc);
 void mali_raster_exec_compute(MtkMaliState *s, unsigned as_nr, uint64_t jc);
+void mali_raster_shutdown_pool(void);
 
 void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
                            const MaliFbdInfo *fbd,
@@ -288,7 +384,7 @@ void mali_raster_load_attr(MaliDrawCtx *ctx, uint32_t attr_idx,
 
 void mali_raster_lea_attr(MaliDrawCtx *ctx, uint32_t attr_idx,
                           uint32_t vtx_id, uint32_t inst_id,
-                          uint32_t out_regs[3]);
+                          uint32_t reg_fmt, uint32_t out_regs[3]);
 
 void mali_raster_st_cvt(MaliDrawCtx *ctx, uint64_t addr, uint32_t fmt_desc,
                         uint32_t vecsize, const uint32_t in_regs[4]);

@@ -25,6 +25,8 @@
 #define MSDC_INT         0x0c
 #define MSDC_INTEN       0x10
 #define MSDC_FIFOCS      0x14
+#define MSDC_TXDATA      0x18
+#define MSDC_RXDATA      0x1c
 #define SDC_CFG          0x30
 #define SDC_CMD          0x34
 #define SDC_ARG          0x38
@@ -73,13 +75,20 @@ typedef struct {
     uint32_t erase_start;
     uint32_t erase_end;
 
-    /* Pending data transfer armed by SDC_CMD, executed by MSDC_DMA_CTRL_START */
+    /* Pending data transfer armed by SDC_CMD, executed by MSDC_DMA_CTRL_START or PIO */
     bool data_pending;
     bool data_is_write;
     bool data_is_extcsd;
     uint64_t data_lba;
     uint32_t data_blocks;
     uint32_t data_blksz;
+
+    /* SDHC card state (transient, for mtk-msdc1 virtual microSD) */
+    bool is_sd;
+    bool app_cmd;
+    uint8_t data_buf[64];
+    uint32_t data_buf_len;
+    uint32_t pio_pos;
 } MtkMsdcDev;
 
 static void mtk_msdc_update_irq(MtkMsdcDev *s)
@@ -129,7 +138,12 @@ static void mtk_msdc_exec_cmd(MtkMsdcDev *s, uint32_t rawcmd)
     uint32_t blksz = (rawcmd >> 16) & 0xfff;
     uint32_t auto_cmd = (rawcmd >> 28) & 0x3;
 
+    bool is_app = s->app_cmd;
+    s->app_cmd = false;
+
     s->data_pending = false;
+    s->data_buf_len = 0;
+    s->pio_pos = 0;
     s->regs[SDC_RESP0 >> 2] = 0;
     s->regs[SDC_RESP1 >> 2] = 0;
     s->regs[SDC_RESP2 >> 2] = 0;
@@ -147,11 +161,68 @@ static void mtk_msdc_exec_cmd(MtkMsdcDev *s, uint32_t rawcmd)
         s->regs[MSDC_INT >> 2] |= MSDC_INT_ACMDRDY;
     }
 
+    if (s->is_sd && is_app) {
+        switch (opcode) {
+        case 6:  /* ACMD6: SET_BUS_WIDTH */
+        case 23: /* ACMD23: SET_WR_BLK_ERASE_COUNT */
+        case 42: /* ACMD42: SET_CLR_CARD_DETECT */
+            s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY | 0x20u;
+            break;
+        case 13: /* ACMD13: SD_STATUS (64 bytes) */
+            s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY | 0x20u;
+            memset(s->data_buf, 0, 64);
+            s->data_buf_len = 64;
+            s->data_pending = true;
+            s->data_is_write = false;
+            s->data_is_extcsd = false;
+            s->data_blocks = 1;
+            s->data_blksz = blksz ? blksz : 64;
+            break;
+        case 22: /* ACMD22: SEND_NUM_WR_BLOCKS (4 bytes) */
+            s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY | 0x20u;
+            memset(s->data_buf, 0, 4);
+            s->data_buf_len = 4;
+            s->data_pending = true;
+            s->data_is_write = false;
+            s->data_is_extcsd = false;
+            s->data_blocks = 1;
+            s->data_blksz = 4;
+            break;
+        case 41: /* ACMD41: SD_SEND_OP_COND (ready + SDHC CCS=1 + 3.2-3.4V, no S18A) */
+            s->regs[SDC_RESP0 >> 2] = 0xC0FF8000u;
+            break;
+        case 51: /* ACMD51: SEND_SCR (8 bytes: SD_SPEC=2, 1/4-bit bus width) */
+            s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY | 0x20u;
+            memset(s->data_buf, 0, 8);
+            s->data_buf[0] = 0x02; /* SCR_STRUCTURE=0, SD_SPEC=2 (v2.00+) */
+            s->data_buf[1] = 0x35; /* DATA_STAT_AFTER_ERASE=0, SD_SECURITY=3, SD_BUS_WIDTHS=5 (1|4-bit) */
+            s->data_buf_len = 8;
+            s->data_pending = true;
+            s->data_is_write = false;
+            s->data_is_extcsd = false;
+            s->data_blocks = 1;
+            s->data_blksz = blksz ? blksz : 8;
+            break;
+        default:
+            s->regs[MSDC_INT >> 2] |= MSDC_INT_CMDTMO;
+            mtk_msdc_update_irq(s);
+            return;
+        }
+        s->regs[MSDC_INT >> 2] |= MSDC_INT_CMDRDY;
+        mtk_msdc_update_irq(s);
+        return;
+    }
+
     switch (opcode) {
     case 0: /* GO_IDLE_STATE */
         s->rca = 0;
         break;
-    case 1: /* SEND_OP_COND (MMC OCR: ready | sector-mode | 1.8V + 2.7-3.6V) */
+    case 1: /* SEND_OP_COND (MMC only; SD cards must timeout) */
+        if (s->is_sd) {
+            s->regs[MSDC_INT >> 2] |= MSDC_INT_CMDTMO;
+            mtk_msdc_update_irq(s);
+            return;
+        }
         s->regs[SDC_RESP0 >> 2] = 0xC0FF8080u;
         break;
     case 2: /* ALL_SEND_CID (128-bit R2: rsp[0]=RESP3 .. rsp[3]=RESP0) */
@@ -161,14 +232,39 @@ static void mtk_msdc_exec_cmd(MtkMsdcDev *s, uint32_t rawcmd)
         s->regs[SDC_RESP1 >> 2] = 0x4d000001u;
         s->regs[SDC_RESP0 >> 2] = 0x23456781u;
         break;
-    case 3: /* SET_RELATIVE_ADDR */
-        s->rca = (uint16_t)(arg >> 16);
+    case 3: /* SET_RELATIVE_ADDR (MMC) / SEND_RELATIVE_ADDR (SD) */
+        if (s->is_sd) {
+            s->rca = 0x1234;
+            s->regs[SDC_RESP0 >> 2] = ((uint32_t)s->rca << 16) | 0x0500u;
+        } else {
+            s->rca = (uint16_t)(arg >> 16);
+            s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY;
+        }
+        break;
+    case 5: /* SLEEP_AWAKE (MMC) / IO_SEND_OP_COND (SDIO -> timeout for SD mem) */
+        if (s->is_sd) {
+            s->regs[MSDC_INT >> 2] |= MSDC_INT_CMDTMO;
+            mtk_msdc_update_irq(s);
+            return;
+        }
         s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY;
         break;
-    case 5: /* SLEEP_AWAKE */
-        s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY;
-        break;
-    case 6: { /* SWITCH (update EXT_CSD) */
+    case 6: { /* SWITCH (MMC EXT_CSD) / SD_SWITCH (SD 64-byte status) */
+        if (s->is_sd) {
+            s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY;
+            memset(s->data_buf, 0, 64);
+            s->data_buf[1] = 0x01;  /* max current = 1 mA */
+            s->data_buf[12] = 0x80;
+            s->data_buf[13] = 0x03; /* Group 1 supports Default(0) + High-Speed(1) */
+            s->data_buf[16] = (uint8_t)(arg & 0x0fu); /* selected group 1 function */
+            s->data_buf_len = 64;
+            s->data_pending = true;
+            s->data_is_write = false;
+            s->data_is_extcsd = false;
+            s->data_blocks = 1;
+            s->data_blksz = blksz ? blksz : 64;
+            break;
+        }
         uint8_t access = (arg >> 24) & 0x3;
         uint8_t index = (arg >> 16) & 0xff;
         uint8_t value = (arg >> 8) & 0xff;
@@ -185,7 +281,11 @@ static void mtk_msdc_exec_cmd(MtkMsdcDev *s, uint32_t rawcmd)
     case 7: /* SELECT_CARD */
         s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY;
         break;
-    case 8: /* SEND_EXT_CSD (512-byte read via DMA) */
+    case 8: /* SEND_EXT_CSD (MMC) / SEND_IF_COND (SD v2.0) */
+        if (s->is_sd) {
+            s->regs[SDC_RESP0 >> 2] = arg;
+            break;
+        }
         s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY;
         s->data_pending = true;
         s->data_is_write = false;
@@ -194,12 +294,31 @@ static void mtk_msdc_exec_cmd(MtkMsdcDev *s, uint32_t rawcmd)
         s->data_blocks = 1;
         s->data_blksz = blksz ? blksz : 512;
         break;
-    case 9: /* SEND_CSD (128-bit R2: eMMC 4.x+, sector mode, 512B blocks) */
+    case 9: /* SEND_CSD (128-bit R2) */
+        if (s->is_sd) {
+            /* SDHC CSD v2.0: capacity = (C_SIZE + 1) * 512 KiB */
+            uint32_t c_size = (s->total_sectors >= 1024ULL)
+                              ? (uint32_t)((s->total_sectors / 1024ULL) - 1ULL) : 0;
+            s->regs[SDC_RESP3 >> 2] = 0x400E0032u;
+            s->regs[SDC_RESP2 >> 2] = 0x5B590000u | ((c_size >> 16) & 0x3fu);
+            s->regs[SDC_RESP1 >> 2] = ((c_size & 0xffffu) << 16) | 0x7F80u;
+            s->regs[SDC_RESP0 >> 2] = 0x0A400001u;
+            break;
+        }
         s->regs[SDC_RESP3 >> 2] = 0xD0270132u;
         s->regs[SDC_RESP2 >> 2] = 0x0F5903FFu;
         s->regs[SDC_RESP1 >> 2] = 0xFFFFFFE7u;
         s->regs[SDC_RESP0 >> 2] = 0x8A404000u;
         break;
+    case 55: /* APP_CMD (SD prefix) */
+        if (s->is_sd) {
+            s->app_cmd = true;
+            s->regs[SDC_RESP0 >> 2] = MMC_R1_TRAN_READY | 0x20u;
+            break;
+        }
+        s->regs[MSDC_INT >> 2] |= MSDC_INT_CMDTMO;
+        mtk_msdc_update_irq(s);
+        return;
     case 10: /* SEND_CID */
         s->regs[SDC_RESP3 >> 2] = 0x15010041u;
         s->regs[SDC_RESP2 >> 2] = 0x30355145u;
@@ -270,6 +389,17 @@ static void mtk_msdc_transfer_chunk(MtkMsdcDev *s, hwaddr buf_addr,
         return;
     }
 
+    if (s->data_buf_len > 0) {
+        uint64_t off = *byte_off;
+        if (off < s->data_buf_len) {
+            uint32_t n = MIN(len, (uint32_t)(s->data_buf_len - off));
+            dma_memory_write(&address_space_memory, buf_addr,
+                             s->data_buf + off, n, MEMTXATTRS_UNSPECIFIED);
+        }
+        *byte_off += len;
+        return;
+    }
+
     if (s->data_is_extcsd) {
         uint64_t off = *byte_off;
         if (off < sizeof(s->ext_csd)) {
@@ -285,8 +415,8 @@ static void mtk_msdc_transfer_chunk(MtkMsdcDev *s, hwaddr buf_addr,
     if (s->data_is_write) {
         dma_memory_read(&address_space_memory, buf_addr, tmp, len,
                         MEMTXATTRS_UNSPECIFIED);
-        if (*byte_off < 34 * 512) {
-            /* Protect MBR + Primary GPT from raw RPMB/boot0 probes */
+        if (!s->is_sd && *byte_off < 34 * 512) {
+            /* Protect eMMC MBR + Primary GPT from raw RPMB/boot0 probes */
         } else if (blk_pwrite(s->blk, *byte_off, len, tmp, 0) < 0) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: blk_pwrite failed @ 0x%" PRIx64 "\n",
                           s->name, *byte_off);
@@ -321,7 +451,8 @@ static void mtk_msdc_exec_dma(MtkMsdcDev *s)
     uint32_t gpd_ptr  = le32_to_cpu(gpd[2]);
     uint32_t gpd_len  = le32_to_cpu(gpd[3]);
 
-    uint64_t byte_off = s->data_is_extcsd ? 0 : (s->data_lba * 512ULL);
+    uint64_t byte_off = (s->data_is_extcsd || s->data_buf_len > 0)
+                        ? 0 : (s->data_lba * 512ULL);
     uint64_t total_expected = (uint64_t)s->data_blocks * s->data_blksz;
     uint64_t transferred = 0;
 
@@ -373,6 +504,41 @@ static uint64_t mtk_msdc_dev_read(void *opaque, hwaddr addr, unsigned size)
     if (addr == MSDC_PS) {
         /* DAT0..DAT7 idle high (bit 16 = DAT0 not busy), CMD high (bit 24) */
         return (s->regs[MSDC_PS >> 2] & 0x0000ffffu) | 0x01ff0000u;
+    }
+    if (addr == MSDC_FIFOCS) {
+        uint32_t rxcnt = 0;
+        if (s->data_pending && !s->data_is_write) {
+            uint32_t total = s->data_buf_len ? s->data_buf_len
+                             : (s->data_blocks * s->data_blksz);
+            if (s->pio_pos < total) {
+                rxcnt = MIN(128u, total - s->pio_pos);
+            }
+        }
+        return (s->regs[MSDC_FIFOCS >> 2] & ~0xffu) | rxcnt;
+    }
+    if (addr == MSDC_RXDATA) {
+        uint32_t val = 0;
+        if (s->data_pending && !s->data_is_write) {
+            uint32_t total = s->data_buf_len ? s->data_buf_len
+                             : (s->data_blocks * s->data_blksz);
+            uint8_t tmp[4] = { 0 };
+            uint32_t n = MIN((uint32_t)size, (s->pio_pos < total) ? (total - s->pio_pos) : 0u);
+            if (s->data_buf_len) {
+                memcpy(tmp, s->data_buf + s->pio_pos, n);
+            } else if (s->data_is_extcsd) {
+                memcpy(tmp, s->ext_csd + s->pio_pos, n);
+            } else if (s->blk && n) {
+                blk_pread(s->blk, s->data_lba * 512ULL + s->pio_pos, n, tmp, 0);
+            }
+            s->pio_pos += n;
+            memcpy(&val, tmp, 4);
+            if (s->pio_pos >= total) {
+                s->data_pending = false;
+                s->regs[MSDC_INT >> 2] |= MSDC_INT_XFER_COMPL | MSDC_INT_DXFER_DONE;
+                mtk_msdc_update_irq(s);
+            }
+        }
+        return val;
     }
     if (addr == MSDC_DMA_CFG) {
         /* DMA never busy (STS bit 0 = 0) */
@@ -468,6 +634,7 @@ void mt6768_msdc_create(MemoryRegion *sysmem, hwaddr base, qemu_irq irq,
 {
     MtkMsdcDev *s = g_new0(MtkMsdcDev, 1);
     s->name = name;
+    s->is_sd = (strcmp(name, "mtk-msdc1") == 0);
     s->irq = irq;
     s->blk = blk;
     if (blk) {
@@ -476,9 +643,9 @@ void mt6768_msdc_create(MemoryRegion *sysmem, hwaddr base, qemu_irq irq,
         int64_t sz = blk_getlength(blk);
         s->total_sectors = (sz > 0) ? (uint64_t)(sz / 512) : 0;
         mtk_msdc_init_ext_csd(s);
-        qemu_log_mask(LOG_UNIMP, "%s: attached eMMC image (%" PRIu64 " sectors = %.2f GiB)\n",
-                      name, s->total_sectors,
-                      (double)(s->total_sectors * 512ULL) / (1024.0 * 1024.0 * 1024.0));
+        qemu_log_mask(LOG_UNIMP, "%s: attached %s image (%" PRIu64 " sectors = %.2f MiB)\n",
+                      name, s->is_sd ? "SDHC" : "eMMC", s->total_sectors,
+                      (double)(s->total_sectors * 512ULL) / (1024.0 * 1024.0));
     }
 
     MemoryRegion *mr = g_new0(MemoryRegion, 1);

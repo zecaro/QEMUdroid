@@ -10,8 +10,10 @@
  *   - FMA (23-bit) & ADD (20-bit) ALU, control-flow, and message instructions
  */
 
+#ifndef MALI_EMU_DYLIB
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#endif
 #include "mt6768_mali_gpu.h"
 #include <math.h>
 #include <pthread.h>
@@ -2036,7 +2038,19 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
         float c = bi_mod_f32(u32_to_f32(FMA_SRC(s2_idx)), false, (op >> 17) & 1U);
         int32_t scale = (int32_t)FMA_SRC(s3_idx);
         unsigned d = (op >> 12) & 7U;
-        float val = fmaf(a, b, c);
+        if (d == 6) { /* special=scale16 */
+            scale = (int16_t)(scale & 0xffff);
+        }
+        float val;
+        if ((d == 4 || d == 5) && (a == 0.0f || b == 0.0f)) {
+            /* special=n: 0 * Inf/NaN -> 0 + c */
+            val = c;
+        } else if (d == 7 && (a == 0.0f || b == 0.0f)) {
+            /* special=left: if A==0 or B==0, A*B treated as A (used by sqrt(0)=0*+Inf=0!) */
+            val = a + c;
+        } else {
+            val = fmaf(a, b, c);
+        }
         if (d < 4) {
             val = bi_apply_clamp(ldexpf(val, scale), d);
         } else {
@@ -2055,8 +2069,14 @@ static uint32_t bi_exec_fma(const MaliDrawCtx *ctx,
         int32_t sc0 = (int16_t)(s3 & 0xffffU);
         int32_t sc1 = (int16_t)(s3 >> 16);
         unsigned d = (op >> 12) & 7U;
-        float r0 = ldexpf(fmaf(a0, b0, c0), sc0);
-        float r1 = ldexpf(fmaf(a1, b1, c1), sc1);
+        float v0 = ((d == 4 || d == 5) && (a0 == 0.0f || b0 == 0.0f)) ? c0
+                 : (d == 7 && (a0 == 0.0f || b0 == 0.0f)) ? (a0 + c0)
+                 : fmaf(a0, b0, c0);
+        float v1 = ((d == 4 || d == 5) && (a1 == 0.0f || b1 == 0.0f)) ? c1
+                 : (d == 7 && (a1 == 0.0f || b1 == 0.0f)) ? (a1 + c1)
+                 : fmaf(a1, b1, c1);
+        float r0 = ldexpf(v0, sc0);
+        float r1 = ldexpf(v1, sc1);
         if (d < 4) {
             r0 = bi_apply_clamp(r0, d);
             r1 = bi_apply_clamp(r1, d);
@@ -2829,14 +2849,23 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
             return 0;
         }
 
-        /* Read full 16-byte Blend descriptor (preloaded per draw when available) */
+        /* Read full 16-byte Blend descriptor (preloaded per draw when available).
+         * Inside a blend shader (depth > 0), honor the (desc_w2, desc_w3) operands
+         * passed directly to +BLEND instead of re-reading the draw's mode=0 desc! */
         uint32_t bdesc[4] = { 0, 0, desc_w2, desc_w3 };
-        if (ctx->blend_descs_valid) {
-            memcpy(bdesc, ctx->blend_descs[rt_idx], sizeof(bdesc));
-        } else if (ctx->blend_descs_va) {
-            mt6768_mali_va_read(ctx->mali, ctx->as_nr,
-                                ctx->blend_descs_va + (uint64_t)rt_idx * 16ULL,
-                                bdesc, sizeof(bdesc));
+        if (depth == 0) {
+            if (ctx->blend_descs_valid) {
+                memcpy(bdesc, ctx->blend_descs[rt_idx], sizeof(bdesc));
+            } else if (ctx->blend_descs_va) {
+                mt6768_mali_va_read(ctx->mali, ctx->as_nr,
+                                    ctx->blend_descs_va + (uint64_t)rt_idx * 16ULL,
+                                    bdesc, sizeof(bdesc));
+            }
+        } else {
+            if (ctx->blend_descs_valid) {
+                bdesc[0] = ctx->blend_descs[rt_idx][0];
+                bdesc[1] = ctx->blend_descs[rt_idx][1];
+            }
         }
         uint32_t mode = bdesc[2] & 3U;
 
@@ -2845,16 +2874,19 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
             return 0;
         }
 
-        /* Mode 0: Blend Shader */
+        /* Mode 0: Blend Shader (never recurse into same shader PC) */
         if (mode == 0 && depth < BIFROST_MAX_BLEND_DEPTH) {
             uint32_t pc_lo = bdesc[3] & ~0xfU;
             static uint32_t g_bsh_log;
-            if (__atomic_fetch_add(&g_bsh_log, 1, __ATOMIC_RELAXED) < 15) {
+            if (__atomic_fetch_add(&g_bsh_log, 1, __ATOMIC_RELAXED) < 20) {
                 qemu_log_mask(LOG_UNIMP,
-                              "mali-bifrost: BLEND_SHADER rt=%u sh=0x%" PRIx64 " pc_lo=0x%x bdesc=[%08x,%08x,%08x,%08x]\n",
-                              rt_idx, shader_va, pc_lo, bdesc[0], bdesc[1], bdesc[2], bdesc[3]);
+                              "mali-bifrost: BLEND_SHADER d=%u rt=%u sh=0x%" PRIx64
+                              " dw=[%08x,%08x] bd=[%08x,%08x,%08x,%08x] sr=%u r=[%08x,%08x,%08x,%08x]\n",
+                              depth, rt_idx, shader_va, desc_w2, desc_w3,
+                              bdesc[0], bdesc[1], bdesc[2], bdesc[3],
+                              sr, r[sr], r[(sr+1)&63], r[(sr+2)&63], r[(sr+3)&63]);
             }
-            if (pc_lo != 0) {
+            if (pc_lo != 0 && (depth == 0 || pc_lo != (uint32_t)(shader_va & ~0xfULL))) {
                 uint64_t blend_pc = (shader_va & ~0xffffffffULL) | (uint64_t)pc_lo;
                 uint32_t bregs[64];
                 memset(bregs, 0, sizeof(bregs));
@@ -2872,10 +2904,16 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
             }
         }
 
-        /* Mode 1/2 (Opaque / Fixed-Function) or fallback from Mode 0 */
-        unsigned reg_fmt = (bdesc[3] >> 24) & 7U;
+        /* Mode 1/2 (Opaque / Fixed-Function) or terminal store from Blend Shader */
+        unsigned reg_fmt = (mode == 0) ? 1U : ((bdesc[3] >> 24) & 7U);
         float src_rgba[4];
         bi_unpack_src_rgba(r, sr, reg_fmt, src_rgba);
+
+        if (depth > 0 && mode == 1) {
+            ctx->out_rt_rgba8[rt_idx] = bi_pack_rgba8_f32(src_rgba);
+            ctx->out_rt_written[rt_idx] = true;
+            return 0;
+        }
 
         uint32_t dst_rgba8 = 0;
         if (ctx->rt_rgba[rt_idx] &&
@@ -2903,10 +2941,11 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
                              ldexpf(a1, (int16_t)(e >> 16)));
     }
 
-    /* +LEA_ATTR.1 (mask=0x0ffe00, exact=0x0c8400) */
+    /* +LEA_ATTR.1 (mask=0x0ffe00, exact=0x0c8400, register_format=auto) */
     if ((op & 0x0ffe00U) == 0x0c8400U) {
         uint32_t tmp[3] = { 0 };
-        mali_raster_lea_attr(ctx, ADD_SRC(s2_idx), ADD_SRC(s0_idx), ADD_SRC(s1_idx), tmp);
+        mali_raster_lea_attr(ctx, ADD_SRC(s2_idx), ADD_SRC(s0_idx), ADD_SRC(s1_idx),
+                             MALI_REGFMT_AUTO, tmp);
         for (unsigned k = 0; k < 3 && sr + k < 64; k++) {
             r[sr + k] = tmp[k];
         }
@@ -3033,11 +3072,12 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
         return 0;
     }
 
-    /* +LEA_ATTR_IMM.1 (mask=0x0ffc00, exact=0x0c8000) */
+    /* +LEA_ATTR_IMM.1 (mask=0x0ffc00, exact=0x0c8000, register_format=auto) */
     if ((op & 0x0ffc00U) == 0x0c8000U) {
         unsigned attr_idx = (op >> 6) & 0xfU;
         uint32_t tmp[3] = { 0 };
-        mali_raster_lea_attr(ctx, attr_idx, ADD_SRC(s0_idx), ADD_SRC(s1_idx), tmp);
+        mali_raster_lea_attr(ctx, attr_idx, ADD_SRC(s0_idx), ADD_SRC(s1_idx),
+                             MALI_REGFMT_AUTO, tmp);
         for (unsigned k = 0; k < 3 && sr + k < 64; k++) {
             r[sr + k] = tmp[k];
         }
@@ -3500,21 +3540,25 @@ static uint32_t bi_exec_add(MaliDrawCtx *ctx,
         return bi_pack_v2f16(a, b);
     }
 
-    /* +LEA_ATTR.0 (mask=0x0fc600, exact=0x0c0400) */
+    /* +LEA_ATTR.0 (mask=0x0fc600, exact=0x0c0400, bits[13:11]=register_format) */
     if ((op & 0x0fc600U) == 0x0c0400U) {
+        unsigned reg_fmt = (op >> 11) & 7U;
         uint32_t tmp[3] = { 0 };
-        mali_raster_lea_attr(ctx, ADD_SRC(s2_idx), ADD_SRC(s0_idx), ADD_SRC(s1_idx), tmp);
+        mali_raster_lea_attr(ctx, ADD_SRC(s2_idx), ADD_SRC(s0_idx), ADD_SRC(s1_idx),
+                             reg_fmt, tmp);
         for (unsigned k = 0; k < 3 && sr + k < 64; k++) {
             r[sr + k] = tmp[k];
         }
         return 0;
     }
 
-    /* +LEA_ATTR_IMM.0 (mask=0x0fc400, exact=0x0c0000) */
+    /* +LEA_ATTR_IMM.0 (mask=0x0fc400, exact=0x0c0000, bits[13:11]=register_format) */
     if ((op & 0x0fc400U) == 0x0c0000U) {
         unsigned attr_idx = (op >> 6) & 0xfU;
+        unsigned reg_fmt = (op >> 11) & 7U;
         uint32_t tmp[3] = { 0 };
-        mali_raster_lea_attr(ctx, attr_idx, ADD_SRC(s0_idx), ADD_SRC(s1_idx), tmp);
+        mali_raster_lea_attr(ctx, attr_idx, ADD_SRC(s0_idx), ADD_SRC(s1_idx),
+                             reg_fmt, tmp);
         for (unsigned k = 0; k < 3 && sr + k < 64; k++) {
             r[sr + k] = tmp[k];
         }

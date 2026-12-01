@@ -14,7 +14,7 @@ import subprocess
 import sys
 import uuid
 
-ROOT = "/Users/joe/Research/QEMUdroid"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PIT_PATH = f"{ROOT}/unpacked/A05M_EUR_OPEN.pit"
 OUT_PATH = f"{ROOT}/emmc/a05m_emmc.raw"
 SECTOR_SIZE = 512

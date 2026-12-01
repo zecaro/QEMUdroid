@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-IMAGE = Path("/Users/joe/Research/QEMUdroid/unpacked/extracted/Image")
+IMAGE = Path(__file__).resolve().parent.parent / "unpacked" / "extracted" / "Image"
 KBASE = 0xFFFFFF8008080000
 
 

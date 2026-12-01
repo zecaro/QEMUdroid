@@ -12,11 +12,112 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/rcu.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
 #include "exec/address-spaces.h"
 #include "mt6768_mali.h"
 #include "mt6768_mali_gpu.h"
+#include <dlfcn.h>
+#include <sys/stat.h>
+
+/* =========================================================================
+ * Live GPU Backend Hot-Reload (/tmp/qemudroid_mali.path -> dlopen dylib)
+ * ========================================================================= */
+typedef void (*MaliExecTilerFn)(MtkMaliState *, unsigned, uint32_t, uint64_t);
+typedef void (*MaliExecFragmentFn)(MtkMaliState *, unsigned, uint64_t);
+typedef void (*MaliVoidFn)(void);
+typedef void (*MaliSetOpsFn)(const MaliHostOps *);
+
+static void *g_mali_dl_handle;
+static MaliVoidFn g_mali_dl_shutdown;
+static time_t g_mali_dl_mtime;
+static MaliExecTilerFn    g_mali_exec_tiler    = mt6768_mali_exec_tiler;
+static MaliExecFragmentFn g_mali_exec_fragment = mt6768_mali_exec_fragment;
+static MaliVoidFn         g_mali_inval_caches  = mali_mem_invalidate_caches;
+static MaliVoidFn         g_mali_inval_shaders = mali_bifrost_invalidate_shaders;
+
+static void mali_host_log_msg(const char *msg)
+{
+    qemu_log_mask(LOG_UNIMP, "%s", msg);
+}
+
+static void mt6768_mali_maybe_reload(void)
+{
+    static int64_t last_check_ns;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (now - last_check_ns < 250000000LL) {
+        return;
+    }
+    last_check_ns = now;
+
+    struct stat st;
+    if (stat("/tmp/qemudroid_mali.path", &st) != 0 || st.st_mtime == g_mali_dl_mtime) {
+        return;
+    }
+    FILE *fp = fopen("/tmp/qemudroid_mali.path", "r");
+    if (!fp) {
+        return;
+    }
+    char path[256] = { 0 };
+    if (!fgets(path, sizeof(path), fp)) {
+        fclose(fp);
+        return;
+    }
+    fclose(fp);
+    size_t n = strlen(path);
+    while (n > 0 && (path[n - 1] == '\n' || path[n - 1] == '\r')) {
+        path[--n] = '\0';
+    }
+    if (!n) {
+        return;
+    }
+
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        fprintf(stderr, "mtk-mali: hot-reload dlopen(%s) failed: %s\n", path, dlerror());
+        g_mali_dl_mtime = st.st_mtime;
+        return;
+    }
+    MaliSetOpsFn set_ops = (MaliSetOpsFn)dlsym(h, "mali_emu_set_ops");
+    MaliVoidFn fn_shutdown = (MaliVoidFn)dlsym(h, "mali_emu_shutdown");
+    MaliExecTilerFn fn_tiler = (MaliExecTilerFn)dlsym(h, "mt6768_mali_exec_tiler");
+    MaliExecFragmentFn fn_frag = (MaliExecFragmentFn)dlsym(h, "mt6768_mali_exec_fragment");
+    MaliVoidFn fn_ic = (MaliVoidFn)dlsym(h, "mali_mem_invalidate_caches");
+    MaliVoidFn fn_is = (MaliVoidFn)dlsym(h, "mali_bifrost_invalidate_shaders");
+    if (!set_ops || !fn_tiler || !fn_frag || !fn_ic || !fn_is) {
+        fprintf(stderr, "mtk-mali: hot-reload missing symbol in %s\n", path);
+        dlclose(h);
+        g_mali_dl_mtime = st.st_mtime;
+        return;
+    }
+    MaliHostOps ops = {
+        .va_read = mt6768_mali_va_read,
+        .va_write = mt6768_mali_va_write,
+        .log_msg = mali_host_log_msg,
+        .rcu_reg = rcu_register_thread,
+        .rcu_unreg = rcu_unregister_thread,
+    };
+    set_ops(&ops);
+
+    void *old_h = g_mali_dl_handle;
+    MaliVoidFn old_shutdown = g_mali_dl_shutdown;
+    g_mali_dl_handle = h;
+    g_mali_dl_shutdown = fn_shutdown;
+    g_mali_exec_tiler = fn_tiler;
+    g_mali_exec_fragment = fn_frag;
+    g_mali_inval_caches = fn_ic;
+    g_mali_inval_shaders = fn_is;
+    g_mali_dl_mtime = st.st_mtime;
+    if (old_shutdown) {
+        old_shutdown();
+    }
+    if (old_h) {
+        dlclose(old_h);
+    }
+    fprintf(stderr, "mtk-mali: HOT-RELOADED GPU backend -> %s\n", path);
+    fflush(stderr);
+}
 
 #define MT6768_MALI_BASE        0x13040000
 #define MT6768_MALI_SIZE        0x00004000
@@ -353,8 +454,8 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
         case MALI_JOB_NULL:
             break;
         case MALI_JOB_CACHE_FLUSH:
-            mali_mem_invalidate_caches();
-            mali_bifrost_invalidate_shaders();
+            g_mali_inval_caches();
+            g_mali_inval_shaders();
             break;
 
         case MALI_JOB_WRITE_VALUE: {
@@ -375,7 +476,8 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
 
         case MALI_JOB_FRAGMENT:
             s->frag_jobs++;
-            mt6768_mali_exec_fragment(s, as_nr, jc);
+            g_mali_exec_fragment(s, as_nr, jc);
+            mt6768_mali_maybe_reload();
             break;
 
         case MALI_JOB_TILER:
@@ -383,7 +485,7 @@ static void mali_exec_job_chain(MtkMaliState *s, unsigned js_nr)
         case MALI_JOB_COMPUTE:
         case MALI_JOB_IDVS:
             s->tiler_jobs++;
-            mt6768_mali_exec_tiler(s, as_nr, job_type, jc);
+            g_mali_exec_tiler(s, as_nr, job_type, jc);
             break;
 
         default:

@@ -359,10 +359,10 @@ static void fts_prepare_read(MtkInputState *s, uint8_t reg, uint32_t datalen)
                               (s->q_tail - s->q_head) & (FTS_TOUCH_Q_SIZE - 1));
             }
 
-            /* If more events remain queued, fire next EINT0 in 12ms */
+            /* If more events remain queued, fire next EINT0 in 6ms */
             if (s->q_head != s->q_tail) {
                 timer_mod(s->touch_timer,
-                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 12000000LL);
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 6000000LL);
             }
         }
         break;
@@ -403,6 +403,10 @@ static void fts_spi_xfer(MtkInputState *s, const uint8_t *tx, uint8_t *rx,
             switch (s->fts_xfer_reg) {
             case 0x55: /* Enter ROM boot */
                 s->fts_dl_addr = 0;
+                break;
+            case 0xA5: /* Power mode write (0x03 = sleep) -> flush stale touch queue */
+                s->q_head = s->q_tail = 0;
+                s->btn_down = false;
                 break;
             case 0xAD: /* Set PRAM/DRAM download address */
                 if (payload && n >= 3) {
@@ -673,6 +677,7 @@ static void mt6768_input_event(DeviceState *dev, QemuConsole *src,
         case Q_KEY_CODE_F3:    kpd_set_key(s, 1, key->down); break; /* VOL+ */
         case Q_KEY_CODE_PGDN:
         case Q_KEY_CODE_F4:    kpd_set_key(s, 2, key->down); break; /* VOL- */
+        case Q_KEY_CODE_F5:    kpd_set_key(s, 7, key->down); break; /* KEEP-AWAKE (KEY_LEFTCTRL) */
         case Q_KEY_CODE_F12:   kpd_set_key(s, 3, key->down); break; /* POWER */
         default: break;
         }
@@ -788,6 +793,7 @@ void mt6768_input_inject_dtb(void *fdt)
         keymap[4] = cpu_to_be32(158); /* KEY_BACK */
         keymap[5] = cpu_to_be32(172); /* KEY_HOMEPAGE */
         keymap[6] = cpu_to_be32(139); /* KEY_MENU */
+        keymap[7] = cpu_to_be32(29);  /* KEY_LEFTCTRL (silent keep-awake pulse) */
         fdt_setprop(fdt, off, "mediatek,kpd-hw-init-map", keymap, sizeof(keymap));
     }
 }

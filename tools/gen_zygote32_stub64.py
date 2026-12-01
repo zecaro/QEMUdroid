@@ -63,9 +63,76 @@ enum {
     NR_read    = 63,
     NR_write   = 64,
     NR_exitgrp = 94,
+    NR_socket  = 198,
     NR_listen  = 201,
+    NR_connect = 203,
     NR_accept4 = 242,
 };
+
+struct sockaddr_un_min {
+    unsigned short sun_family;
+    char sun_path[108];
+};
+
+static int str_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a++ != *b++) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int str_contains(const char *s, const char *sub) {
+    for (; *s; s++) {
+        const char *a = s, *b = sub;
+        while (*a && *b && *a == *b) { a++; b++; }
+        if (*b == 0) return 1;
+    }
+    return 0;
+}
+
+static int read_exact(int fd, void *buf, long len) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        int64_t r = sys3(NR_read, fd, (long)p, len);
+        if (r <= 0) return 0;
+        p += r;
+        len -= r;
+    }
+    return 1;
+}
+
+static int append_str(char *dst, int pos, int cap, const char *s) {
+    while (*s && pos < cap - 2) {
+        dst[pos++] = *s++;
+    }
+    return pos;
+}
+
+static void write_all(int fd, const void *buf, long len);
+
+static int proxy_to_zygote64(const char *req, int req_len, uint8_t out5[5]) {
+    int zfd = (int)sys3(NR_socket, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0);
+    if (zfd < 0) {
+        return 0;
+    }
+    struct sockaddr_un_min sa;
+    for (int i = 0; i < (int)sizeof(sa); i++) ((char *)&sa)[i] = 0;
+    sa.sun_family = 1; /* AF_UNIX */
+    const char *path = "/dev/socket/zygote";
+    int plen = 0;
+    while (path[plen]) {
+        sa.sun_path[plen] = path[plen];
+        plen++;
+    }
+    if (sys3(NR_connect, zfd, (long)&sa, 2 + plen + 1) < 0) {
+        sys1(NR_close, zfd);
+        return 0;
+    }
+    write_all(zfd, req, req_len);
+    int ok = read_exact(zfd, out5, 5);
+    sys1(NR_close, zfd);
+    return ok;
+}
 
 static int str_starts_with(const char *s, const char *p) {
     while (*p) {
@@ -127,7 +194,8 @@ void entry_main(uint64_t *sp) {
     }
     sys2(NR_listen, listen_fd, 16);
 
-    char line[256];
+    char line[512];
+    char req[4096];
     for (;;) {
         int cfd = (int)sys4(NR_accept4, listen_fd, 0, 0, 0);
         if (cfd < 0) {
@@ -143,16 +211,31 @@ void entry_main(uint64_t *sp) {
             }
             int is_spawn = 0;
             int is_abi = 0;
+            int can_proxy = 0;
+            int req_pos = append_str(req, 0, sizeof(req), line);
+            req[req_pos++] = '\n';
             for (int a = 0; a < nargs; a++) {
                 if (read_line(cfd, line, sizeof(line)) < 0) {
                     nargs = -1;
                     break;
                 }
+                const char *out_arg = line;
                 if (str_starts_with(line, "--runtime-args")) {
                     is_spawn = 1;
                 } else if (str_starts_with(line, "--query-abi-list")) {
                     is_abi = 1;
+                } else if (str_eq(line, "--instruction-set=arm")) {
+                    out_arg = "--instruction-set=arm64";
+                } else if (str_starts_with(line, "--abi-list=")) {
+                    out_arg = "--abi-list=arm64-v8a";
+                } else if (str_starts_with(line, "--start-child-zygote")) {
+                    can_proxy = 1;
                 }
+                if (str_contains(line, "webview") || str_contains(line, "WebView")) {
+                    can_proxy = 1;
+                }
+                req_pos = append_str(req, req_pos, sizeof(req), out_arg);
+                req[req_pos++] = '\n';
             }
             if (nargs < 0) {
                 break;
@@ -162,13 +245,15 @@ void entry_main(uint64_t *sp) {
                 const char abi_reply[23] = "\x00\x00\x00\x13" "armeabi-v7a,armeabi";
                 write_all(cfd, abi_reply, 23);
             } else if (is_spawn) {
-                /* ZygoteProcess.attemptZygoteSendArgsAndGetResult() reads
-                 * int32 pid (4B) + boolean usingWrapper (1B) = 5 bytes!
-                 * Sending pid=-1 + usingWrapper=false fails cleanly in <1ms
-                 * instead of blocking DataInputStream.readBoolean() until
-                 * Watchdog kills system_server. */
-                const uint8_t fail_reply[5] = {0xff, 0xff, 0xff, 0xff, 0x00};
-                write_all(cfd, fail_reply, 5);
+                uint8_t reply[5] = {0xff, 0xff, 0xff, 0xff, 0x00};
+                if (can_proxy && req_pos < (int)sizeof(req) - 4) {
+                    if (!proxy_to_zygote64(req, req_pos, reply)) {
+                        reply[0] = 0xff; reply[1] = 0xff;
+                        reply[2] = 0xff; reply[3] = 0xff;
+                        reply[4] = 0x00;
+                    }
+                }
+                write_all(cfd, reply, 5);
             } else {
                 uint32_t resp = 0x00000000u;
                 write_all(cfd, &resp, 4);
@@ -318,7 +403,7 @@ def main():
         tf.write(elf); tf.flush()
         print(subprocess.check_output(["objdump", "-p", tf.name]).decode())
 
-    out_h = Path("/Users/joe/Research/QEMUdroid/qemu/hw/arm/mt6768_zygote32_stub64.h")
+    out_h = Path(__file__).resolve().parent.parent / "qemu/hw/arm/mt6768_zygote32_stub64.h"
     lines = [
         "/* Auto-generated by tools/gen_zygote32_stub64.py — static 1-page ARM64 zygote_secondary responder */",
         "#ifndef HW_ARM_MT6768_ZYGOTE32_STUB64_H",

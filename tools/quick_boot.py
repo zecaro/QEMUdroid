@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-ROOT = "/Users/joe/Research/QEMUdroid"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU = f"{ROOT}/qemu/build/qemu-system-aarch64"
 SERIAL_LOG = f"{ROOT}/logs/quick_serial.log"
 QEMU_LOG = f"{ROOT}/logs/quick_qemu.log"

@@ -147,6 +147,21 @@ static void mt6768_modify_dtb(const struct arm_boot_info *info, void *fdt)
     /* Inject FocalTech FT8057S touchscreen on SPI2 + MediaTek keypad */
     mt6768_input_inject_dtb(fdt);
 
+    /* If a virtual microSD card (-drive id=sdcard) is attached, mark mmc1 non-removable */
+    if (blk_by_name("sdcard")) {
+        off = fdt_path_offset(fdt, "/mmc@11240000");
+        if (off >= 0) {
+            fdt_delprop(fdt, off, "cd-gpios");
+            fdt_setprop_empty(fdt, off, "non-removable");
+            /* Keep standard High-Speed 3.3V (no 1.8V UHS voltage switch needed) */
+            fdt_delprop(fdt, off, "sd-uhs-sdr12");
+            fdt_delprop(fdt, off, "sd-uhs-sdr25");
+            fdt_delprop(fdt, off, "sd-uhs-sdr50");
+            fdt_delprop(fdt, off, "sd-uhs-sdr104");
+            fdt_delprop(fdt, off, "sd-uhs-ddr50");
+        }
+    }
+
     /* HVF host CPU adjustments (Apple Silicon 24 MHz arch_timer, no ARM DSU PMU) */
     if (hvf_enabled()) {
         off = fdt_path_offset(fdt, "/dsu-pmu-0");

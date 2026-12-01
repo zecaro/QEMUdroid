@@ -5,8 +5,9 @@ import gzip
 import subprocess
 from pathlib import Path
 
-UNPACKED = Path("/Users/joe/Research/QEMUdroid/unpacked")
-OUT = Path("/Users/joe/Research/QEMUdroid/unpacked/extracted")
+ROOT = Path(__file__).resolve().parent.parent
+UNPACKED = ROOT / "unpacked"
+OUT = UNPACKED / "extracted"
 OUT.mkdir(parents=True, exist_ok=True)
 
 

@@ -12,9 +12,11 @@
  *     fragment shader dispatch, and RT load/clear/writeback.
  */
 
+#ifndef MALI_EMU_DYLIB
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/rcu.h"
+#endif
 #include "mt6768_mali_gpu.h"
 #include <math.h>
 #include <pthread.h>
@@ -528,7 +530,7 @@ void mali_raster_load_attr(MaliDrawCtx *ctx, uint32_t attr_idx,
  * ========================================================================= */
 void mali_raster_lea_attr(MaliDrawCtx *ctx, uint32_t attr_idx,
                           uint32_t vtx_id, uint32_t inst_id,
-                          uint32_t out_regs[3])
+                          uint32_t reg_fmt, uint32_t out_regs[3])
 {
     out_regs[0] = out_regs[1] = out_regs[2] = 0;
     if (!ctx || !ctx->mali) {
@@ -555,7 +557,9 @@ void mali_raster_lea_attr(MaliDrawCtx *ctx, uint32_t attr_idx,
         return;
     }
 
-    uint32_t icvt_regfmt = infer_regfmt_from_pixel_fmt(attr.pixel_fmt, true);
+    uint32_t icvt_regfmt = (reg_fmt == MALI_REGFMT_AUTO)
+        ? infer_regfmt_from_pixel_fmt(attr.pixel_fmt, true)
+        : (reg_fmt & 0x7u);
     /* Internal Conversion: bits 0..21 = Pixel Format, bits 24..26 = Register Format */
     uint32_t fmt_desc = (attr.pixel_fmt & 0x3fffffu) | ((icvt_regfmt & 0x7u) << 24);
 
@@ -1348,7 +1352,9 @@ typedef struct {
     pthread_cond_t  cv_work;
     pthread_cond_t  cv_done;
     uint32_t        num_workers;
+    pthread_t       tids[MALI_RASTER_BG_WORKERS];
     bool            initialized;
+    bool            shutdown;
     uint64_t        job_gen;
     uint32_t        active_workers;
     MaliRasterJob  *cur_job;
@@ -1492,8 +1498,12 @@ static void *mali_raster_worker_fn(void *arg)
     uint64_t seen_gen = 0;
     pthread_mutex_lock(&g_raster_pool.lock);
     for (;;) {
-        while (g_raster_pool.job_gen == seen_gen) {
+        while (g_raster_pool.job_gen == seen_gen && !g_raster_pool.shutdown) {
             pthread_cond_wait(&g_raster_pool.cv_work, &g_raster_pool.lock);
+        }
+        if (g_raster_pool.shutdown) {
+            pthread_mutex_unlock(&g_raster_pool.lock);
+            break;
         }
         seen_gen = g_raster_pool.job_gen;
         MaliRasterJob *job = g_raster_pool.cur_job;
@@ -1509,9 +1519,30 @@ static void *mali_raster_worker_fn(void *arg)
             pthread_cond_signal(&g_raster_pool.cv_done);
         }
     }
-    /* Unreachable */
     rcu_unregister_thread();
     return NULL;
+}
+
+void mali_raster_shutdown_pool(void)
+{
+    pthread_mutex_lock(&g_raster_pool.lock);
+    if (!g_raster_pool.initialized) {
+        pthread_mutex_unlock(&g_raster_pool.lock);
+        return;
+    }
+    g_raster_pool.shutdown = true;
+    uint32_t n = g_raster_pool.num_workers;
+    pthread_cond_broadcast(&g_raster_pool.cv_work);
+    pthread_mutex_unlock(&g_raster_pool.lock);
+
+    for (uint32_t i = 0; i < n; i++) {
+        pthread_join(g_raster_pool.tids[i], NULL);
+    }
+    pthread_mutex_lock(&g_raster_pool.lock);
+    g_raster_pool.num_workers = 0;
+    g_raster_pool.initialized = false;
+    g_raster_pool.shutdown = false;
+    pthread_mutex_unlock(&g_raster_pool.lock);
 }
 
 static void mali_raster_pool_init_locked(void)
@@ -1520,6 +1551,7 @@ static void mali_raster_pool_init_locked(void)
         return;
     }
     g_raster_pool.initialized = true;
+    g_raster_pool.shutdown = false;
 
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t want = MALI_RASTER_BG_WORKERS;
@@ -1533,14 +1565,13 @@ static void mali_raster_pool_init_locked(void)
     bool has_attr = (pthread_attr_init(&attr) == 0);
     if (has_attr) {
         pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     }
 
     for (uint32_t i = 0; i < want; i++) {
         pthread_t tid;
         if (pthread_create(&tid, has_attr ? &attr : NULL,
                            mali_raster_worker_fn, NULL) == 0) {
-            g_raster_pool.num_workers++;
+            g_raster_pool.tids[g_raster_pool.num_workers++] = tid;
         }
     }
 
@@ -2561,12 +2592,16 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
         }
     }
 
-    /* Optional Bifrost v7 Tile Enable Map (EGL_KHR_partial_update damage mask) */
+    /* Optional Bifrost v7 Tile Enable Map (EGL_KHR_partial_update damage mask).
+     * Each bit in the Bifrost v7 TEM covers a 32x32 pixel super-tile (2x2 of
+     * 16x16 tiles), with row stride in bytes (`fbd->tem_stride`, e.g. 64B). */
     uint8_t *tem_bitmap = NULL;
     uint32_t tem_stride = 0;
-    if (fbd->has_tem && fbd->tem_va) {
-        tem_stride = fbd->tem_stride ? fbd->tem_stride : ((tiles_x + 7u) >> 3);
-        size_t tem_bytes = (size_t)tiles_y * tem_stride;
+    uint32_t tem_rows = (fb_h + 31u) >> 5;
+    if (fbd->has_tem && fbd->tem_va && tem_rows > 0) {
+        uint32_t tem_cols = (fb_w + 31u) >> 5;
+        tem_stride = fbd->tem_stride ? fbd->tem_stride : ((tem_cols + 7u) >> 3);
+        size_t tem_bytes = (size_t)tem_rows * tem_stride;
         if (tem_bytes > 0 && tem_bytes <= 65536u) {
             tem_bitmap = g_malloc0(tem_bytes);
             if (!mt6768_mali_va_read(s, as_nr, fbd->tem_va, tem_bitmap, tem_bytes)) {
@@ -2579,14 +2614,23 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
     /* Writeback modified / cleared render targets and free temporary buffers */
     for (uint32_t rt = 0; rt < rt_count; rt++) {
         if (rt_rgba[rt]) {
-            if (rtds[rt].write_enable && rt_dirty[rt]) {
-                if ((rtds[rt].clean_tile_write || !rt_dirty_tiles[rt]) && !tem_bitmap) {
+            if (rtds[rt].write_enable && (rt_dirty[rt] || fbd->pre_frame0 == 0)) {
+                /*
+                 * CRITICAL TBDR rule:
+                 * When pre_frame0 == 0, the render pass CLEARED the bounding box
+                 * to rtds[rt].clear_rgba8 (even on tiles with zero primitives!).
+                 * Without Transaction Elimination CRCs, skipping untouched tiles
+                 * on a clear pass leaves stale pixels from previous BufferQueue
+                 * frames frozen in blank regions (e.g. scrolling Settings!).
+                 * Only skip untouched tiles when pre_frame0 != 0 (partial reload).
+                 */
+                bool skip_clean = (!rtds[rt].clean_tile_write &&
+                                   fbd->pre_frame0 != 0 &&
+                                   rt_dirty_tiles[rt] != NULL);
+                if (!skip_clean && !tem_bitmap) {
                     mali_mem_rt_store(s, as_nr, &rtds[rt], fb_w, fb_h,
                                       bx0, by0, bx1, by1, rt_rgba[rt]);
                 } else {
-                    /* TBDR clean_tile_write=0 or Tile Enable Map: write back ONLY
-                     * enabled/dirty 16x16 tiles so partial-damage frames preserve
-                     * untouched wallpaper & UI pixels in RAM! */
                     bool wide_afbc = (rtds[rt].wb_block >= MALI_BLOCK_AFBC &&
                                       rtds[rt].afbc_wide_block);
                     uint32_t ty0 = by0 >> 4;
@@ -2594,20 +2638,24 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
                     uint32_t tx0 = bx0 >> 4;
                     uint32_t tx1 = bx1 >> 4;
                     for (uint32_t ty = ty0; ty <= ty1; ty++) {
-                        const uint8_t *trow = rt_dirty_tiles[rt]
+                        const uint8_t *trow = skip_clean
                                             ? (rt_dirty_tiles[rt] + (size_t)ty * tiles_x)
                                             : NULL;
-                        const uint8_t *tem_row = tem_bitmap
-                                               ? (tem_bitmap + (size_t)ty * tem_stride)
+                        uint32_t sty = ty >> 1;
+                        const uint8_t *tem_row = (tem_bitmap && sty < tem_rows)
+                                               ? (tem_bitmap + (size_t)sty * tem_stride)
                                                : NULL;
                         uint32_t tx = tx0;
                         while (tx <= tx1) {
                             while (tx <= tx1) {
                                 bool en = true;
                                 if (tem_row) {
-                                    en = ((tem_row[tx >> 3] >> (tx & 7u)) & 1u) != 0;
+                                    uint32_t stx = tx >> 1;
+                                    if ((stx >> 3) < tem_stride) {
+                                        en = ((tem_row[stx >> 3] >> (stx & 7u)) & 1u) != 0;
+                                    }
                                 }
-                                if (en && trow && !rtds[rt].clean_tile_write) {
+                                if (en && trow) {
                                     en = trow[tx] != 0;
                                 }
                                 if (en) {
@@ -2622,9 +2670,12 @@ void mali_raster_exec_pass(MtkMaliState *s, unsigned as_nr,
                             while (tx <= tx1) {
                                 bool en = true;
                                 if (tem_row) {
-                                    en = ((tem_row[tx >> 3] >> (tx & 7u)) & 1u) != 0;
+                                    uint32_t stx = tx >> 1;
+                                    if ((stx >> 3) < tem_stride) {
+                                        en = ((tem_row[stx >> 3] >> (stx & 7u)) & 1u) != 0;
+                                    }
                                 }
-                                if (en && trow && !rtds[rt].clean_tile_write) {
+                                if (en && trow) {
                                     en = trow[tx] != 0;
                                 }
                                 if (!en) {

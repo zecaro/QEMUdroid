@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/Users/joe/Research/QEMUdroid"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 QEMU="${ROOT}/qemu/build/qemu-system-aarch64"
 EMMC="${ROOT}/emmc/a05m_emmc.raw"
 EXTRACTED="${ROOT}/unpacked/extracted"

@@ -14,9 +14,11 @@
  *     alpha-to-one, color mask)
  */
 
+#ifndef MALI_EMU_DYLIB
 #include "qemu/osdep.h"
-#include <math.h>
 #include "qemu/log.h"
+#endif
+#include <math.h>
 #include "mt6768_mali_gpu.h"
 
 /* =========================================================================

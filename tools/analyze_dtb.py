@@ -3,7 +3,8 @@ import gzip
 import subprocess
 from pathlib import Path
 
-EXT = Path("/Users/joe/Research/QEMUdroid/unpacked/extracted")
+ROOT = Path(__file__).resolve().parent.parent
+EXT = ROOT / "unpacked" / "extracted"
 
 
 def analyze_dts(path: Path):
@@ -80,7 +81,7 @@ def inspect_ramdisk():
 
 def inspect_tzar_and_gz():
     print("\n=== TZAR PAYLOAD ===")
-    tzar = Path("/Users/joe/Research/QEMUdroid/unpacked/tzar.img").read_bytes()
+    tzar = (ROOT / "unpacked" / "tzar.img").read_bytes()
     payload = tzar[512:]
     print("TZAR payload[:64]:", payload[:64])
     res = subprocess.run(["file", "-"], input=payload[:4096], capture_output=True)
